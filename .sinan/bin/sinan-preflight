@@ -1,0 +1,1646 @@
+#!/usr/bin/env python3
+"""Deterministic sinan-run preflight.
+
+Reads `.sinan/bindings.md`, verifies every mechanical check of sinan-run's
+hybrid and publication preflight, stops on the first failure and names it,
+and on success prints the whole run report skeleton — header, `## Actors`
+table, section stubs and a fenced `## Provenance` block carrying the report's
+path and the `Sinan-*` trailers — so the orchestrator writes what the script
+produced rather than retyping a model id or naming the report itself.
+
+    sinan-preflight --orchestrator-runtime claude|codex|agy \
+                   --orchestrator-model <exact model id> \
+                   --orchestrator-effort <effort> \
+                   --branch <the loop branch> \
+                   [--repo DIR] [--pr | --no-pr | --gh] \
+                   [--land | --no-land] \
+                   [--sandbox MODE] [--probe-timeout-seconds N]
+
+    sinan-preflight --check-lessons [--repo DIR]
+    sinan-preflight --stamp [--repo DIR] [--from DIR] [--to DIR]
+
+`--stamp` only projects the Claude bindings onto the installed Claude agent
+definitions' `model:`/`effort:` frontmatter and exits, printing the name of
+each definition it changed on stdout (one per line). `install.sh` and
+`sinan-setup` use it; the full preflight applies the same projection when it
+finds drift, then stops so the stamp is committed before the worktree exists.
+
+`--check-lessons` only checks the selected worktree after branch creation.
+It prints `empty` when recall can be skipped, otherwise `recall`.
+
+In normal mode stdout carries the skeleton (or the stamped names); the check log
+and any failure go to stderr. Exit 0 on success, 1 on a named preflight
+failure, 2 on usage or environment errors — including a Python older than
+3.11, which cannot run this script at all. Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+
+# `import datetime as dt` (not `from datetime import UTC`): this import runs
+# above sinan_defs' version guard, and an ImportError here exits 1 — which
+# install.sh aborts on, where the guard's exit 2 leaves the host's definitions
+# alone (#12). `dt.UTC` is looked up inside `preflight()`, after the guard runs.
+import datetime as dt
+import importlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+# What a valid definition is, what a bindings line means, and which `Sinan-*`
+# trailers a commit carries live in sinan_defs.py beside this script — shared
+# with sinan-agent-run, sinan-config, sinan-todo, sinan-land, sinan-land-squash,
+# and sinan-report, so no two of them can drift. Never write bytecode into the
+# host's .sinan/bin/.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+_sinan_defs = importlib.import_module("sinan_defs")
+_to_fs_bytes = _sinan_defs._to_fs_bytes
+ADAPTER_TIMEOUT_SECONDS = _sinan_defs.ADAPTER_TIMEOUT_SECONDS
+AGY_ROLE_NAMES = _sinan_defs.AGY_ROLE_NAMES
+CLAUDE_ROLE_NAMES = _sinan_defs.CLAUDE_ROLE_NAMES
+CODEX_ROLE_NAMES = _sinan_defs.CODEX_ROLE_NAMES
+CODEX_SANDBOXES = _sinan_defs.CODEX_SANDBOXES
+EFFORTS = _sinan_defs.EFFORTS
+ROLES = _sinan_defs.ROLES
+RUNTIMES = _sinan_defs.RUNTIMES
+STAMPED_FIELDS = _sinan_defs.STAMPED_FIELDS
+BindingError = _sinan_defs.BindingError
+DefinitionError = _sinan_defs.DefinitionError
+agy_stream_result = _sinan_defs.agy_stream_result
+bound_auto_land = _sinan_defs.bound_auto_land
+bound_rounds = _sinan_defs.bound_rounds
+bound_timeout = _sinan_defs.bound_timeout
+claude_result_payload = _sinan_defs.claude_result_payload
+format_rounds = _sinan_defs.format_rounds
+format_timeout = _sinan_defs.format_timeout
+git_opt = _sinan_defs.git_opt
+git_run = _sinan_defs.git_run
+load_agy_definition = _sinan_defs.load_agy_definition
+load_codex_definition = _sinan_defs.load_codex_definition
+per_commit_lines = _sinan_defs.per_commit_lines
+read_bindings = _sinan_defs.read_bindings
+read_claude_definition = _sinan_defs.read_claude_definition
+ref_exists = _sinan_defs.ref_exists
+resolve_codex_sandbox = _sinan_defs.resolve_codex_sandbox
+resolve_default_branch = _sinan_defs.resolve_default_branch
+role_selection = _sinan_defs.role_selection
+split_lf_lines = _sinan_defs.split_lf_lines
+stamp_claude_text = _sinan_defs.stamp_claude_text
+strip_code = _sinan_defs.strip_code
+validate_role_pair = _sinan_defs.validate_role_pair
+validate_selection = _sinan_defs.validate_selection
+
+PUBLICATIONS = ("none", "pr")
+PROBE_PROMPT = "Reply with exactly PROBE_OK and nothing else.\n"
+# where run reports go when the host binds no `Run reports` line
+RUNS_DEFAULT = ".sinan/runs"
+# one segment of a `Run reports` path: paths that cannot be committed on a
+# branch (absolute paths, paths escaping the repository via `..`, or `.git`)
+# would break committing, non-canonical `.`/`..` segments are rejected to keep
+# paths canonical, and unfilled placeholders (`<path>`) or trailing notes would
+# silently create bogus literal paths in the repository that preflight would
+# otherwise hand to the orchestrator without error
+PATH_SEGMENT = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]*")
+# a `Verification gate` value that is one code span and nothing else
+CODE_SPAN = re.compile(r"^`([^`]+)`$")
+# an unfilled template placeholder, in any of the bindings that hold a path or
+# a command
+PLACEHOLDER = re.compile(r"<[^`>]*>")
+# where sinan-run §2 puts worktrees when the host binds no `Worktrees` line
+WORKTREES_DEFAULT = "../<repo-name>-worktrees/"
+# The seam tests/preflight.sh uses to reach the mount-point check through a
+# whole preflight run: its fixture host lives under a tmpdir, where
+# os.path.ismount is False, and CI runs on macOS, so no real bind mount is
+# available to the suite. Set to `1` it makes this script read the primary
+# checkout as a mount point and nothing else. It can flip a verdict, so
+# tests/gate.sh unsets it beside the other two. It is not what defends the
+# check: the suite also calls worktrees_verdict() directly against `/`, a
+# mount point on every host the gate runs on, so deleting the os.path.ismount
+# term fails without it.
+MOUNT_SEAM = "SINAN_FAKE_ROOT_IS_MOUNT"
+
+
+class Failure(Exception):
+    """A named preflight failure: stop with the branch untouched."""
+
+
+class Actor:
+    def __init__(self, role: str, runtime: str, model: str, effort: str, launch: str):
+        self.role = role
+        self.runtime = runtime
+        self.model = model
+        self.effort = effort
+        self.launch = launch  # "native" | "adapter" | "—" (orchestrator, or unresolved)
+
+    @property
+    def label(self) -> str:
+        return self.role.capitalize()
+
+    @property
+    def selection(self) -> tuple[str, str, str]:
+        return (self.runtime, self.model, self.effort)
+
+
+def write_out(text: str) -> None:
+    """Write UTF-8 bytes directly so ASCII stdio codecs never fail on em-dashes or refs."""
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", "surrogateescape"))
+        buf.flush()
+    else:
+        sys.stdout.write(text)
+
+
+def write_err(text: str) -> None:
+    """Write UTF-8 bytes directly so ASCII stdio codecs never fail or backslash-escape."""
+    buf = getattr(sys.stderr, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", "surrogateescape"))
+        buf.flush()
+    else:
+        sys.stderr.write(text)
+
+
+def log(message: str) -> None:
+    write_err(f"sinan-preflight: {message}\n")
+
+
+def ok(message: str) -> None:
+    log(f"ok   {message}")
+
+
+# --- bindings ----------------------------------------------------------------
+# The grammar itself — BINDING_LINE, strip_code(), read_bindings() — and the
+# `Default branch`, `Tags`, `Auto-land`, `Timeout`, and `Rounds` answers live
+# in sinan_defs.py, imported above: sinan-preflight, sinan-config, sinan-todo
+# and sinan-land all read `.sinan/bindings.md` through that one module so no
+# two readers can drift.
+
+
+def branch_slug(branch: str) -> str:
+    """A branch name as a POSIX filename, injectively. `/` is the only
+    character a refname may hold that a POSIX filename may not; `~` is one git
+    forbids in a refname, so substituting it in is reversible and no two
+    branches slug alike. `-` was not reversible: `feat/x/y` and `feat/x-y`
+    mapped onto one path, which is issue #16's silent clobber outliving the
+    fix meant to close it. `check_branch` supplies the premise by refusing
+    what `git check-ref-format` refuses. POSIX is the scope, not a claim about
+    every filesystem: refnames do admit `" < > |`, which POSIX allows in a
+    filename and NTFS does not."""
+    return branch.replace("/", "~")
+
+
+def report_directory(bindings: dict[str, str]) -> str:
+    """The bound run-report directory, or the default. Validated: this is the
+    first binding used as a filesystem path; paths that cannot be committed on
+    a branch (absolute paths, paths escaping the repository via `..`, or
+    `.git`) would break committing, non-canonical `.`/`..` segments are
+    rejected to keep paths canonical, and an unfilled placeholder (historically
+    sinan-setup's `- **Run reports:** `<path>``) or a trailing note would
+    silently create bogus literal paths in the repository that preflight would
+    otherwise hand to the orchestrator without error."""
+    value = strip_code(bindings.get("run reports", ""))
+    if not value:
+        return RUNS_DEFAULT
+    directory = value.rstrip("/")
+    segments = directory.split("/")
+    # ".git" cannot be committed on a branch, and on the case-insensitive
+    # filesystems this project targets, ".Git" and ".git." resolve to the same
+    # directory; one normalization also covers "", "." and ".."
+    if any(
+        seg.lower().rstrip(".") in ("", ".git") or PATH_SEGMENT.fullmatch(seg) is None
+        for seg in segments
+    ):
+        raise Failure(
+            f"`Run reports` binding {value!r} is not accepted as a run-report "
+            "directory — the run report is committed on the loop's branch, so "
+            "bind an accepted repository-relative directory (for example "
+            f"`.sinan/runs/`), drop the line to take {RUNS_DEFAULT}/, or "
+            "re-run sinan-setup"
+        )
+    return directory
+
+
+def empty_lessons_directory(repo: Path, bindings: dict[str, str]) -> bool:
+    """Only skip recall for an explicitly bound, demonstrably empty sink.
+
+    Unbound hosts need discovery. A file can itself be a ledger, and an
+    unfamiliar README may contain lessons. Leave either to normal recall.
+    """
+    value = strip_code(bindings.get("lessons", ""))
+    if not value or value.lower() == "none chosen yet":
+        return False
+    directory = repo
+    try:
+        for part in value.rstrip("/").split("/"):
+            if part in ("", ".", "..") or not PATH_SEGMENT.fullmatch(part):
+                return False
+            directory /= part
+            if directory.is_symlink():
+                return False
+        # A clean diff alone misses sparse or assume-unchanged entries.
+        paths = (".sinan/bindings.md", value)
+        tracked = git_run(repo, "ls-files", "-v", "-z", "--", *paths)
+        if tracked.returncode or any(
+            row and not row.startswith(b"H ") for row in tracked.stdout.split(b"\0")
+        ):
+            return False
+        if git_run(repo, "diff", "--quiet", "--no-ext-diff", "HEAD", "--", *paths).returncode:
+            return False
+        try:
+            children = list(directory.iterdir())
+        except FileNotFoundError:
+            return True
+        for child in children:
+            if child.name not in (".gitkeep", "README.md") or child.is_symlink():
+                return False
+            if not child.is_file() or child.stat().st_size > 512:
+                return False
+            text = child.read_text(encoding="utf-8").strip()
+            if text and (child.name != "README.md" or not re.fullmatch(
+                r"# Lessons(?:\s+Durable engineering lessons learned while working on `[^`\n]+`\.)?",
+                text,
+            )):
+                return False
+        return True
+    except (OSError, UnicodeError):
+        return False
+
+
+def gate_command(bindings: dict[str, str]) -> str:
+    """The bound verification gate, validated as a command, or "" if none is
+    bound — skipping the binding is supported, stating it wrongly is not.
+    sinan-setup's own rule (SKILL.md, "Do not invent a verification gate") is
+    that a stated-but-wrong command is worse than an absent one: a missing
+    gate reads to sinan-branch-review as "not run", a wrong one produces a
+    confident false verdict. The shape refused here is the one `Run reports`
+    already has a validator for — an unfilled placeholder, or a code span
+    carrying a trailing note — because this repository's own gate binding was
+    written that way, as ``tests/gate.sh <ref>` — snapshots the commit and
+    ...`, which is a bash syntax error run as its consumers are told to run
+    it.
+
+    It lives here and not in sinan_defs.py, beside report_directory() and on
+    the same grounds: what moved into that module is the bindings *grammar*
+    and `bound_default_branch()`, the one binding two scripts resolve, because
+    a grammar written twice drifted (design decision 12). This binding has one
+    programmatic reader — sinan-land and sinan-agent-run never read it, and
+    every other mention of it is prose a skill hands to an agent — so there is
+    no second implementation for it to drift from, and moving it while its
+    sibling validator stayed would make sinan_defs.py a home for whatever
+    touches a binding rather than for what the scripts must agree on.
+
+    CODE_SPAN is deliberately not strip_code(): that function takes the outer
+    backtick runs off whatever is there, which turns a value carrying a
+    trailing note into a command with a stray backtick in it — the exact
+    silence refused above. The strictness is the point, so do not fold the two
+    together.
+
+    It diverges from bound_default_branch() on one input, deliberately: a
+    present-but-empty binding — `- **Verification gate:**`, or a code span
+    holding only spaces — reads here as no binding at all, where the sibling
+    refuses it. The sibling must refuse, because a `Default branch` line that
+    falls through lands the run on the branch the host bound away from and
+    says nothing. Falling through here produces no wrong action: the caller
+    logs "none bound" and sinan-branch-review reports the gate as not run,
+    which is what an absent line means too. The cost is a missed diagnostic on
+    a line someone half-filled, and it is priced above a shipped validator
+    growing a new refusal in a closing round; tests/preflight.sh pins the
+    reading so it stays a decision (iteration 4 review, F8)."""
+    raw = bindings.get("verification gate", "").strip()
+    if not raw:
+        return ""
+    if "`" in raw:
+        span = CODE_SPAN.match(raw)
+        if span is None:
+            raise Failure(
+                f"`Verification gate` binding {raw!r} is not a single command — "
+                "the value is run as written, so bind the command alone in one "
+                "code span and put any explanation in the host's own docs"
+            )
+        raw = span.group(1).strip()
+    if PLACEHOLDER.search(raw):
+        raise Failure(
+            f"`Verification gate` binding {raw!r} still holds a template "
+            "placeholder — fill it in with the command to run, or drop the "
+            "line so the gate reads as not bound"
+        )
+    return raw
+
+
+def report_path(repo: Path, bindings: dict[str, str], branch: str, stamp: str) -> str:
+    """Where this loop's run report goes. The branch is the uniqueness key:
+    §2 creates it with `git worktree add -b`, which git refuses when the
+    branch exists, so no two live loops hold the same branch (issue #16 — a
+    bare timestamp collided at minute granularity and one report was silently
+    clobbered). `check_branch` proves that here, where the path is minted,
+    instead of leaving it to §2; `branch_slug` carries it into the filename.
+    The stamp leads: it is fixed-width, so a plain directory listing sorts
+    chronologically. Branch-first grouped a branch's reports adjacently
+    instead, which buys nothing where a branch holds one loop. The loop's own
+    UTC start is minted once by the caller and passed in, so the filename's
+    stamp and the skeleton header's `UTC start` cannot disagree."""
+    path = f"{report_directory(bindings)}/{stamp}-{branch_slug(branch)}.md"
+    # §4 deletes the branch at landing, freeing the name: a loop reusing it
+    # within the landed loop's mint minute would re-mint this exact path and
+    # overwrite the landed report silently — issue #16's residual
+    if (repo / path).exists():
+        raise Failure(
+            f"run report {path} already exists — a prior loop on this branch "
+            "name already holds it; pick another branch or let the minute pass"
+        )
+    return path
+
+
+def resolve_roles(
+    bindings: dict[str, str], orchestrator_runtime: str | None = None
+) -> list[Actor]:
+    """The bound Builder and Reviewer, validated.
+
+    With an orchestrator runtime every role is required and its launch mode
+    (native or adapter) is resolved. Without one — the `--stamp` projection —
+    a missing role is skipped and the launch is left unresolved; the
+    triple validation is the same either way. A full preflight also checks
+    the resulting pair before stamping or probing.
+    """
+    actors: list[Actor] = []
+    for role in ROLES:
+        raw = bindings.get(role)
+        if raw is None:
+            if orchestrator_runtime is None:
+                continue
+            raise Failure(
+                f"no {role.capitalize()} line in .sinan/bindings.md — "
+                "run sinan-setup, or add `- **"
+                f"{role.capitalize()}:** `<{'|'.join(RUNTIMES)}>` · `<exact model id>` · `<effort>`"
+            )
+        runtime, model, effort = role_selection(role, raw)
+        if orchestrator_runtime is None:
+            launch = "—"
+        else:
+            launch = (
+                "native"
+                if runtime == orchestrator_runtime and runtime != "agy"
+                else "adapter"
+            )
+            ok(f"{role.capitalize()}: {runtime} · {model} · {effort} → {launch}")
+        actors.append(Actor(role, runtime, model, effort, launch))
+    return actors
+
+
+# --- Claude definitions: the binding's projection ----------------------------
+
+
+def project_claude_definition(
+    source: Path, destination: Path, actor: Actor | None
+) -> list[str]:
+    """Copy `source` to `destination`, stamping the bound model/effort.
+
+    Returns the list of frontmatter changes the projection made (empty when
+    the definition already matched; the file may still have been copied).
+    """
+    text, fields = read_claude_definition(source)
+    changes: list[str] = []
+    if actor is None:
+        new_text = text
+    else:
+        expected_name = CLAUDE_ROLE_NAMES[actor.role]
+        if fields.get("name") != expected_name:
+            raise Failure(
+                f"{source} has name={fields.get('name')!r}; expected {expected_name!r}"
+            )
+        for key in STAMPED_FIELDS:
+            have, want = fields.get(key), getattr(actor, key)
+            if have != want:
+                changes.append(f"{key} {have!r} → {want!r}")
+        new_text = (
+            stamp_claude_text(text, source, actor.model, actor.effort)
+            if changes
+            else text
+        )
+    if not (
+        destination.exists() and destination.read_text(encoding="utf-8") == new_text
+    ):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(new_text, encoding="utf-8")
+    return changes
+
+
+def stamp_claude_definitions(
+    agents_from: Path, agents_to: Path, actors: list[Actor]
+) -> list[str]:
+    """Project every Claude binding; return the definition names that changed.
+
+    In place (the host's `.claude/agents/`), only sinan's own role
+    definitions are touched — whatever else the host keeps there is not
+    sinan's to read or judge. Projecting into another directory copies
+    every definition shipped in `agents_from` (sinan's own set), stamping
+    the bound ones.
+    """
+    by_name = {CLAUDE_ROLE_NAMES[a.role]: a for a in actors if a.runtime == "claude"}
+    if agents_to == agents_from:
+        names = sorted(by_name)
+    else:
+        names = (
+            sorted(p.stem for p in agents_from.glob("*.md"))
+            if agents_from.is_dir()
+            else []
+        )
+        for name in by_name:
+            if name not in names:
+                raise Failure(
+                    f"Claude agent definition not found: {agents_from / (name + '.md')}"
+                )
+    stamped: list[str] = []
+    for name in names:
+        actor = by_name.get(name)
+        source = agents_from / f"{name}.md"
+        destination = agents_to / source.name
+        try:
+            changes = project_claude_definition(source, destination, actor)
+        except DefinitionError as exc:
+            raise Failure(f"{exc} — run install.sh") from exc
+        if changes:
+            stamped.append(source.name)
+            log(f"stamped {destination}: {', '.join(changes)}")
+        elif actor is not None:
+            ok(
+                f"{source.name} frontmatter matches the {actor.label} binding ({actor.model} · {actor.effort})"
+            )
+    return stamped
+
+
+# --- Codex definitions ---------------------------------------------------------
+
+
+def check_codex_definition(repo: Path, actor: Actor) -> None:
+    role_name = CODEX_ROLE_NAMES[actor.role]
+    definition = repo / ".codex" / "agents" / f"{role_name}.toml"
+    try:
+        load_codex_definition(definition, actor.role)
+    except DefinitionError as exc:
+        suffix = " — run install.sh" if not definition.is_file() else ""
+        raise Failure(f"{exc}{suffix}") from exc
+    ok(
+        f"{role_name}.toml has name, description, developer_instructions and pins no execution settings"
+    )
+
+
+# --- Antigravity definitions ---------------------------------------------------
+
+
+def check_agy_definition(repo: Path, actor: Actor) -> None:
+    role_name = AGY_ROLE_NAMES[actor.role]
+    definition = repo / ".agents" / "agents" / role_name / "agent.md"
+    try:
+        load_agy_definition(definition, actor.role)
+    except DefinitionError as exc:
+        suffix = " — run install.sh" if not definition.is_file() else ""
+        raise Failure(f"{exc}{suffix}") from exc
+    ok(
+        f"{role_name}/agent.md has name, description, role instructions and pins no execution settings"
+    )
+
+
+# --- environment and adapter --------------------------------------------------
+
+
+def check_native_claude_env(actors: list[Actor]) -> None:
+    native = [a for a in actors if a.runtime == "claude" and a.launch == "native"]
+    if not native:
+        return
+    for variable, attribute in (
+        ("CLAUDE_CODE_SUBAGENT_MODEL", "model"),
+        ("CLAUDE_CODE_EFFORT_LEVEL", "effort"),
+    ):
+        ambient = os.environ.get(variable)
+        if ambient is None:
+            ok(f"{variable} is not set")
+            continue
+        for actor in native:
+            bound = getattr(actor, attribute)
+            if ambient != bound:
+                raise Failure(
+                    f"ambient {variable}={ambient!r} outranks the native {actor.label}'s "
+                    f"{attribute} {bound!r}; unset it before launching"
+                )
+        ok(f"{variable}={ambient!r} matches every native Claude role")
+
+
+def check_adapter(repo: Path, actor: Actor, sandbox: str | None) -> None:
+    cli = shutil.which(actor.runtime)
+    if cli is None:
+        raise Failure(
+            f"{actor.label} is an adapter launch but {actor.runtime!r} is not on PATH"
+        )
+    ok(f"{actor.label} adapter target {actor.runtime} on PATH ({cli})")
+    runner = repo / ".sinan" / "bin" / "sinan-agent-run"
+    if not runner.is_file() or not os.access(runner, os.X_OK):
+        raise Failure(f"{runner} is missing or not executable — run install.sh")
+    if actor.runtime == "codex":
+        resolved = resolve_codex_sandbox(actor.role, sandbox)
+        source = "override" if sandbox is not None else "default"
+        ok(f"{actor.label} Codex adapter sandbox: {resolved} ({source})")
+
+
+def adapter_command(
+    actor: Actor, sandbox: str | None, timeout: float = ADAPTER_TIMEOUT_SECONDS
+) -> str:
+    parts = [
+        ".sinan/bin/sinan-agent-run",
+        f"--runtime {actor.runtime}",
+        f"--role {actor.role}",
+        f"--model {actor.model}",
+        f"--effort {actor.effort}",
+    ]
+    if actor.runtime == "codex":
+        parts.append(f"--sandbox {resolve_codex_sandbox(actor.role, sandbox)}")
+    parts.append(f"--timeout-seconds {format_timeout(timeout)}")
+    parts.append("--cwd <worktree>")
+    return " ".join(parts)
+
+
+# --- publication ---------------------------------------------------------------
+
+
+def run(
+    command: list[str],
+    cwd: Path,
+    timeout: float = 60.0,
+    stdin: str | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a check command; a hang is a named failure, never a traceback.
+
+    stdin is always a pipe (the prompt, or nothing): a command that would
+    otherwise wait on a terminal — a credential helper, a browser login —
+    gets EOF and times out here instead of hanging the preflight.
+    """
+    try:
+        return subprocess.run(
+            [_to_fs_bytes(arg) for arg in command],
+            cwd=_to_fs_bytes(cwd),
+            input=stdin if stdin is not None else "",
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise Failure(f"`{' '.join(command)}` timed out after {timeout:g}s") from None
+
+
+def check_branch(repo: Path, branch: str) -> None:
+    """The branch this loop is about to create: a name git will take, and one
+    no local branch already holds or blocks.
+
+    Both are premises of the report path minted from it. `branch_slug` is
+    injective only over refnames, and a branch is a uniqueness key only while
+    nobody else holds it. §2's `git worktree add -b` enforces the second — but
+    it runs after every probe and the 120s push dry-run, so a loop launched
+    onto a branch another live loop owns would spend the whole gate and print
+    that loop's `Run report:` path before git refused the branch.
+    """
+    # the full-ref form, not `--branch`: `--branch` expands `@{-1}` to the
+    # previous branch and blesses the shorthand itself (fourth review, 4)
+    if run(["git", "check-ref-format", f"refs/heads/{branch}"], repo).returncode != 0:
+        raise Failure(
+            f"branch {branch!r} is not a valid branch name — `git "
+            "check-ref-format` refuses it, and so would `git worktree add -b`"
+        )
+    if (
+        run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], repo
+        ).returncode
+        == 0
+    ):
+        raise Failure(
+            f"branch {branch!r} already exists — another loop may own it and the "
+            "run report named after it; stop and report it, never rename and continue"
+        )
+    # git stores branches as files under refs/heads/, so an existing branch
+    # that is a `/`-prefix of this one — or one nested under it — blocks
+    # creation exactly like an equal name: `cannot lock ref`, and §2 would
+    # hit it only after the probes (fourth review, 1)
+    parts = branch.split("/")
+    for i in range(1, len(parts)):
+        prefix = "/".join(parts[:i])
+        if (
+            run(
+                ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{prefix}"], repo
+            ).returncode
+            == 0
+        ):
+            raise Failure(
+                f"branch {prefix!r} already exists, so git cannot create {branch!r} "
+                "nested under it — pick a name not under an existing branch"
+            )
+    if run(
+        ["git", "for-each-ref", "--count=1", f"refs/heads/{branch}/"], repo
+    ).stdout.strip():
+        raise Failure(
+            f"a branch exists under {branch!r}/, so git cannot create {branch!r} "
+            "— pick a name no existing branch nests under"
+        )
+    ok(f"branch {branch} is free")
+
+
+def remote_host(url: str) -> str | None:
+    match = re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://(?:[^@/]+@)?([^/:]+)", url)
+    if match:
+        return match.group(1)
+    match = re.match(r"^(?:[^@/]+@)?([^:/]+):", url)
+    if match:
+        return match.group(1)
+    return None
+
+
+def resolve_publication(flag: str | None, bindings: dict[str, str]) -> str:
+    if flag is not None:
+        source = {"pr": "--pr", "none": "--no-pr", "gh": "--gh"}[flag]
+        value = flag
+    else:
+        raw = bindings.get("publication")
+        if raw is None:
+            ok("publication: none (no Publication binding)")
+            return "none"
+        source = "Publication binding"
+        value = strip_code(raw).lower()
+    if value == "gh":
+        raise Failure(
+            f"publication `gh` ({source}) is reserved and not implemented — bind `none` or `pr`"
+        )
+    if value not in PUBLICATIONS:
+        raise Failure(
+            f"publication {value!r} ({source}) is not one of {', '.join(PUBLICATIONS)}"
+        )
+    ok(f"publication: {value} ({source})")
+    return value
+
+
+def resolve_landing_authority(
+    publication: str, flag: str | None, bound: str | None
+) -> str:
+    """Resolve local-only landing authority with precedence CLI > Auto-land > on.
+
+    Under `Publication: pr`, PR merges stay user-approved regardless of
+    `Auto-land`, and an explicit `--land` is refused as contradictory.
+    """
+    if publication == "pr":
+        if flag == "on":
+            raise Failure(
+                "--land conflicts with Publication: pr — PR merges stay user-approved "
+                "regardless of Auto-land (pass --no-pr --land for a local-only auto-land)"
+            )
+        if bound is not None:
+            ok(
+                f"landing authority: pr (user-approved; Auto-land: {bound} applies only to local-only runs)"
+            )
+        else:
+            ok("landing authority: pr (user-approved)")
+        return "pr (user-approved)"
+    if flag == "on":
+        authority = "local-only (--land)"
+    elif flag == "off":
+        authority = "opted out (--no-land)"
+    elif bound == "on":
+        authority = "local-only (Auto-land: on)"
+    elif bound == "off":
+        authority = "opted out (Auto-land: off)"
+    else:
+        authority = "local-only (default)"
+    ok(f"landing authority: {authority}")
+    return authority
+
+
+def check_default_branch(repo: Path, bindings: dict[str, str]) -> str:
+    """Resolve and validate the host's default branch through `sinan_defs`.
+
+    Runs on every host — pr or not — before frontmatter stamping, probes, or
+    publication checks, so an empty, NUL-bearing, `'HEAD'`,
+    `origin/<name>`-prefixed, or nonexistent `Default branch` binding, or a
+    broken `origin/HEAD`, fails by name before any mutation or slow step and
+    with the same words `sinan-land` and `sinan-land-squash` emit. The resolved
+    name is handed to `base_ref()` and, on `pr` hosts, to `check_publication()`
+    so default-branch resolution runs once.
+    """
+    default, source = resolve_default_branch(repo, bindings=bindings)
+    if default is None:
+        raise Failure(
+            "cannot resolve the default branch — bind it in .sinan/bindings.md"
+        )
+    ok(
+        f"default branch bound: {default}"
+        if source == "the .sinan/bindings.md binding"
+        else f"default branch: {default} ({source})"
+    )
+    return default
+
+
+def disambiguate_ref(repo: Path, short: str, full: str) -> str:
+    """Return `short` when git resolves it without ambiguity to `full`'s target, else `full`.
+
+    On ordinary non-colliding hosts (including unique symbolic branches) this
+    keeps the readable `<default>` or `origin/<default>` spelling. When `short`
+    is ambiguous or resolves to a different target than `full`, this falls back
+    to `full` (`refs/heads/<default>` or `refs/remotes/origin/<default>`).
+    """
+    proc = git_run(
+        repo,
+        "-c",
+        "core.warnAmbiguousRefs=true",
+        "rev-parse",
+        "--verify",
+        "--symbolic-full-name",
+        short,
+        lc_all_c=True,
+    )
+    if proc.returncode == 0:
+        stderr_lines = proc.stderr.decode("utf-8", "surrogateescape").split("\n")
+        ambiguous = any(
+            line.startswith(("warning: refname ", "error: refname "))
+            and " is ambiguous" in line
+            for line in stderr_lines
+        )
+        if not ambiguous:
+            resolved = proc.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+            if resolved == full or (
+                resolved and resolved == git_opt(repo, "symbolic-ref", "--quiet", full)
+            ):
+                return short
+    return full
+
+
+def base_ref(repo: Path, default: str) -> tuple[str, str]:
+    """What the report's `Base:` line names, and the reason when it is the
+    local default rather than `origin/<default>`: no
+    `refs/remotes/origin/<default>` here (§2's offline case), or a local
+    `refs/heads/<default>` carrying commits the tracking ref lacks.
+
+    `check_default_branch()` has already checked through `sinan_defs` that
+    `default` is present in `refs/heads/<default>` or
+    `refs/remotes/origin/<default>`, so `base_ref()` picks between the tracking
+    ref and the local branch — returning the short form (`origin/<default>` or
+    `<default>`) when git resolves it without ambiguity to the same target, or
+    falling back to `refs/remotes/origin/<default>` / `refs/heads/<default>`
+    otherwise.
+
+    The ahead case is the first self-hosted loop's incident: `sinan-setup` §3b
+    commits `.sinan/bindings.md` to the default branch and asks for no
+    push, so a worktree cut from `origin/<default>` there saw no bindings and
+    no plan, and nothing failed loudly. A local default that is merely behind
+    still yields the tracking ref; one that has diverged yields the local
+    default, and §2's mid-run sync merges origin into the branch."""
+    if not ref_exists(repo, f"refs/remotes/origin/{default}"):
+        return (
+            disambiguate_ref(repo, default, f"refs/heads/{default}"),
+            f"no origin/{default} tracking ref",
+        )
+    if ref_exists(repo, f"refs/heads/{default}"):
+        ahead = git_run(
+            repo,
+            "rev-list",
+            "--count",
+            f"refs/remotes/origin/{default}..refs/heads/{default}",
+        )
+        ahead_out = ahead.stdout.decode("utf-8", "replace").strip()
+        if ahead.returncode == 0 and ahead_out not in ("", "0"):
+            n = ahead_out
+            return (
+                disambiguate_ref(repo, default, f"refs/heads/{default}"),
+                f"carries {n} commit{'' if n == '1' else 's'} origin/{default} lacks",
+            )
+    return (
+        disambiguate_ref(repo, f"origin/{default}", f"refs/remotes/origin/{default}"),
+        "",
+    )
+
+
+def primary_checkout(repo: Path) -> Path:
+    """The repository's main worktree, whatever `repo` names.
+
+    The mount boundary is a property of the checkout git actually puts
+    worktrees beside, and `--repo` defaults to `git rev-parse
+    --show-toplevel`, which inside a linked worktree is that worktree — so
+    taking `repo` itself would read `.worktrees/home` as the root, find it is
+    not a mount point, and pass the binding a preflight run from the primary
+    refuses. `--git-common-dir` is the main worktree's `.git` from anywhere in
+    the repository; it prints relative to the cwd, which is why `repo` is both
+    the cwd and the base. A non-repository (or a git too old to answer) keeps
+    `repo`: `check_branch` has already refused anything that is not a
+    repository by then.
+    """
+    result = git_run(repo, "rev-parse", "--git-common-dir")
+    common_raw = os.fsdecode(result.stdout.rstrip(b"\r\n"))
+    if result.returncode != 0 or not common_raw:
+        return repo
+    return (
+        Path(os.path.normpath(os.path.join(repo, common_raw)))
+        .resolve()
+        .parent
+    )
+
+
+def _own_segments(root: Path, value: str) -> list[str]:
+    """The segments of `value` its author wrote, for the shape rule to judge.
+
+    Relative values are all their author's, minus the trailing slash — judged
+    exactly as before. An absolute value's leading segments are the host's
+    path to `root`, so under the root only the segments the author wrote past
+    it are returned, and outside the root nothing is: `worktrees_verdict`
+    refuses that as resolving outside instead, which says the true thing.
+
+    The root is stripped by prefix, not by normalizing first: `normpath`
+    cancels `a/..` pairs, and cancelling one would drop the very segment the
+    shape rule exists to catch — `/workspace/$HOME/..` is `/workspace` only
+    until §2's shell expands `$HOME` somewhere else entirely.
+    """
+    if not value.startswith("/"):
+        return [seg for seg in value.rstrip("/").split("/") if seg != ""]
+    written = [seg for seg in value.rstrip("/").split("/") if seg != ""]
+    prefix = [seg for seg in str(root).split("/") if seg != ""]
+    if written[: len(prefix)] != prefix:
+        return []
+    return written[len(prefix) :]
+
+
+def worktrees_verdict(root: Path, bindings: dict[str, str]) -> tuple[str, str | None]:
+    """Judge the `Worktrees` binding against `root`, the primary checkout.
+
+    Returns the line to log and the failure text, or `None` where it passes —
+    split from the caller so a test can call it with a directory it did not
+    have to mount: `/` is a mount point on every POSIX host, so the
+    mount-point branch is reachable without a seam, a privilege, or a
+    platform.
+
+    When the primary checkout is itself a mount point — the container case:
+    only the repository is bind-mounted, so `/workspace` is a boundary — a
+    worktree path outside it lands on the container's own filesystem.
+    Measured 2026-08-26 on a consumer repository bound to the sibling default:
+    ten worktrees live on the host read as `prunable` inside the container,
+    where the relative link resolves to a root-owned path that is invisible
+    from the host and dies with it — and a host `git worktree prune` then
+    deregisters a running loop's worktree mid-run.
+
+    Absence is judged, not only a stated value: with no `Worktrees` line
+    sinan-run §2 takes the sibling default, which is outside the mount too, so
+    refusing only an explicit binding would pass exactly the host the incident
+    came from. Off a mount-point root every value passes — the sibling default
+    is right there, and this script has no business ranking host conventions.
+
+    `os.path.ismount` is the property, not `/.dockerenv`: that file is present
+    in a container mounting the repository's *parent*, where the sibling
+    default is fine, and absent under other runtimes.
+    """
+    raw = bindings.get("worktrees")
+    value = strip_code(raw) if raw is not None else ""
+    location = value or WORKTREES_DEFAULT
+    if not (os.environ.get(MOUNT_SEAM) == "1" or os.path.ismount(root)):
+        return f"worktrees: {location} (root is not a mount point)", None
+    fix = (
+        " Bind - **Worktrees:** `.worktrees/` in .sinan/bindings.md, and "
+        "git-ignore that directory in the host yourself: install.sh never "
+        "writes .gitignore"
+    )
+    # A value this script cannot judge is refused rather than resolved: the
+    # same residue `report_directory` and `gate_command` refuse — sinan-setup's
+    # own template line is `- **Worktrees:** `<path>`` — and §2 hands the value
+    # to a shell, where `~` and `$HOME` expand to somewhere outside the mount
+    # that nothing here would have seen. `..` passes PATH_SEGMENT on its own
+    # and is judged by where it resolves to.
+    #
+    # Only the *binding author's own* segments are judged. An absolute value
+    # is written as the root's path plus a tail, and the root's path is the
+    # host's, not the binding's: a checkout under `/home/my user/` or a
+    # `-odd/` segment would otherwise be refused as "not a plain path" for
+    # characters nobody in bindings.md typed. So an absolute value under the
+    # root is judged on its tail beyond the root — its own segments, still
+    # judged, and the leading empty segment gone with the root. An absolute
+    # value *outside* the root skips the shape rule entirely and is refused
+    # below as resolving outside, which is the truthful message: an absolute
+    # path carries no `~`, and a `$HOME` segment outside the root is outside
+    # either way.
+    segments = _own_segments(root, value)
+    if value and (
+        PLACEHOLDER.search(value)
+        or any(PATH_SEGMENT.fullmatch(seg) is None for seg in segments)
+    ):
+        return "", (
+            f"{root} is a mount point, where a worktree outside it dies with "
+            f"the container, and the `Worktrees` binding {value!r} is not a "
+            "plain path this can place — fill in any placeholder, drop any "
+            "trailing note, and expand `~` or `$HOME` yourself." + fix
+        )
+    resolved = Path(os.path.normpath(os.path.join(root, location))).resolve()
+    if resolved == root or root in resolved.parents:
+        return f"worktrees: {location} (inside the mount-point root)", None
+    stated = (
+        f"the `Worktrees` binding {value!r}"
+        if value
+        else f"no `Worktrees` line, so sinan-run §2 takes {WORKTREES_DEFAULT}, which"
+    )
+    return "", (
+        f"{root} is a mount point and {stated} resolves outside it "
+        f"({resolved}) — a worktree there lands on the container's own "
+        "filesystem, invisible from the host and gone with the container, "
+        "and a host `git worktree prune` deregisters it mid-run." + fix
+    )
+
+
+def check_worktrees_binding(repo: Path, bindings: dict[str, str]) -> None:
+    """The `Worktrees` binding, checked only where getting it wrong is fatal —
+    against the primary checkout, not whatever worktree this ran from."""
+    line, failure = worktrees_verdict(primary_checkout(repo), bindings)
+    if failure is not None:
+        raise Failure(failure)
+    ok(line)
+
+
+def check_publication(repo: Path, default: str, branch: str) -> str:
+    origin = run(["git", "remote", "get-url", "origin"], repo)
+    if origin.returncode != 0:
+        raise Failure("publication is pr but there is no `origin` remote")
+    url = origin.stdout.strip()
+    host = remote_host(url)
+    if host is None:
+        raise Failure(f"cannot read a host from origin url {url!r}")
+    ok(f"origin {url} (host {host})")
+
+    if shutil.which("gh") is None:
+        raise Failure("publication is pr but `gh` is not on PATH")
+    auth = run(["gh", "auth", "status", "--hostname", host], repo)
+    if auth.returncode != 0:
+        detail = (auth.stderr or auth.stdout).strip().splitlines()
+        raise Failure(
+            f"`gh auth status --hostname {host}` failed"
+            + (f": {detail[-1]}" if detail else "")
+        )
+    ok(f"gh authenticated for {host}")
+
+    push = run(
+        ["git", "push", "--dry-run", "origin", f"HEAD:refs/heads/{branch}"],
+        repo,
+        timeout=120.0,
+    )
+    if push.returncode != 0:
+        detail = push.stderr.strip().splitlines()
+        raise Failure(
+            f"`git push --dry-run origin HEAD:refs/heads/{branch}` failed"
+            + (f": {detail[-1]}" if detail else "")
+        )
+    ok(f"push permission proven for refs/heads/{branch} (dry run)")
+
+    upstream = run(
+        ["git", "rev-parse", "--abbrev-ref", f"{default}@{{upstream}}"], repo
+    )
+    if upstream.returncode != 0:
+        raise Failure(f"default branch {default!r} has no upstream")
+    ok(f"default branch {default} tracks {upstream.stdout.strip()}")
+    return f"pr — origin {url}, branch {branch}"
+
+
+# --- availability probe ------------------------------------------------------------
+
+
+def probe_detail(stdout: str, stderr: str) -> str:
+    """The runtime's own last word on a failed probe, for the named failure."""
+    for raw_line in reversed(split_lf_lines(stdout)):
+        line = raw_line.strip(" \t")
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            result_obj = event.get("result")
+            message = (
+                result_obj.get("error") or result_obj.get("response")
+                if isinstance(result_obj, dict)
+                else None
+            )
+            if not message:
+                message = event.get("result") or event.get("message")
+            error = event.get("error")
+            if isinstance(error, dict):
+                message = error.get("message") or message
+            elif isinstance(error, str) and error.strip(" \t\r\n"):
+                message = error
+            if isinstance(message, str):
+                cleaned = message.strip(" \t\r\n")
+                if cleaned:
+                    return f": {cleaned}"
+    lines = [
+        line.strip(" \t")
+        for line in split_lf_lines(stderr or stdout)
+        if line.strip(" \t")
+    ]
+    return f": {lines[-1]}" if lines else ""
+
+
+def codex_reported_model(events: list[dict]) -> str | None:
+    """The model a Codex JSON stream names, if it names one at all.
+
+    Measured 2026-08-22: `codex exec --json` emits thread.started,
+    turn.started, item.*, turn.completed/turn.failed, and error events, none
+    of which carries a model id. The check is kept for a stream that does
+    (a `model` field on an event, its `payload`, or its `item`).
+    """
+    for event in events:
+        for holder in (event, event.get("payload"), event.get("item")):
+            if isinstance(holder, dict) and isinstance(holder.get("model"), str):
+                return holder["model"]
+    return None
+
+
+def probe(runtime: str, model: str, effort: str, repo: Path, timeout: float) -> None:
+    """One minimal, read-only call through the runtime's CLI. Never retried.
+
+    The effort travels exactly as sinan-agent-run sends it — `--effort` plus
+    `CLAUDE_CODE_EFFORT_LEVEL` for Claude, `-c model_reasoning_effort` for
+    Codex, `--effort` for Antigravity — so a model that rejects the bound
+    effort fails here, not at the first launch after the worktree exists.
+    """
+    cli = shutil.which(runtime)
+    if cli is None:
+        raise Failure(f"cannot probe {model}: {runtime!r} is not on PATH")
+    env = os.environ.copy()
+    probe_stdin = PROBE_PROMPT
+    if runtime == "claude":
+        # No --bare: it skips keychain reads, and a live probe then reports
+        # "Not logged in" for an authenticated account. --tools "" keeps the
+        # call read-only.
+        command = [
+            cli,
+            "--print",
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--tools",
+            "",
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+        ]
+        env["CLAUDE_CODE_SUBAGENT_MODEL"] = model
+        env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
+    elif runtime == "agy":
+        # --mode plan keeps the probe read-only; stream-json carries init.model
+        # for corroboration (measured 2026-12-03: --output-format json omits it).
+        command = [
+            cli,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--mode",
+            "plan",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ]
+        probe_stdin = (
+            json.dumps(
+                {"event": "user", "message": {"content": PROBE_PROMPT}},
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+    else:
+        command = [
+            cli,
+            "exec",
+            "--ephemeral",
+            "--model",
+            model,
+            "--sandbox",
+            "read-only",
+            "-C",
+            str(repo),
+            "--skip-git-repo-check",
+            "-c",
+            f"model_reasoning_effort={json.dumps(effort)}",
+            "--json",
+            "-",
+        ]
+    what = f"probe of {runtime} {model} · {effort}"
+    try:
+        result = run(command, repo, timeout=timeout, stdin=probe_stdin, env=env)
+    except Failure:
+        raise Failure(f"{what} timed out after {timeout:g}s") from None
+    if result.returncode != 0:
+        raise Failure(
+            f"{what} failed (exit {result.returncode})"
+            + probe_detail(result.stdout, result.stderr)
+        )
+    if runtime == "claude":
+        # Not a whole-stdout json.loads: the CLI leaks MCP client diagnostics
+        # onto stdout beside the result object (measured 2026-08-25), and a
+        # probe whose own call succeeded must not fail on that noise.
+        try:
+            payload = claude_result_payload(result.stdout)
+        except ValueError as exc:
+            raise Failure(f"{what} returned malformed JSON: {exc}") from exc
+        if payload.get("is_error"):
+            raise Failure(f"{what} reported an error result")
+        model_usage = payload.get("modelUsage")
+        # The CLI reports the bound id verbatim, suffix included (measured
+        # 2026-08-22: `claude-sonnet-5[1m]` → modelUsage key `claude-sonnet-5[1m]`).
+        if not isinstance(model_usage, dict) or model not in model_usage:
+            reported = sorted(model_usage) if isinstance(model_usage, dict) else None
+            raise Failure(f"{what} ran on {reported!r}, not the bound model")
+        ok(
+            f"probed claude {model} · {effort} once: available (modelUsage {sorted(model_usage)})"
+        )
+        return
+    if runtime == "agy":
+        try:
+            init_payload, result_payload, _ = agy_stream_result(result.stdout)
+        except ValueError as exc:
+            raise Failure(f"{what} returned malformed stream JSON: {exc}") from exc
+        status = result_payload.get("status")
+        if status != "SUCCESS":
+            detail = result_payload.get("error")
+            suffix = f": {detail}" if isinstance(detail, str) and detail.strip() else ""
+            raise Failure(f"{what} reported non-success status {status!r}{suffix}")
+        reported = init_payload.get("model") if isinstance(init_payload, dict) else None
+        if reported != model:
+            raise Failure(f"{what} ran on {reported!r}, not the bound model")
+        ok(f"probed agy {model} · {effort} once: available (init.model {reported})")
+        return
+    events: list[dict] = []
+    for line in split_lf_lines(result.stdout):
+        if not line.strip(" \t"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise Failure(f"{what} returned malformed JSONL: {exc}") from exc
+        if isinstance(event, dict):
+            events.append(event)
+    if not events:
+        raise Failure(f"{what} returned no JSONL events")
+    for event in events:
+        if event.get("type") == "error":
+            raise Failure(f"{what} reported an error event: {event.get('message')!r}")
+        if event.get("type") == "turn.failed":
+            error = event.get("error")
+            message = error.get("message") if isinstance(error, dict) else error
+            raise Failure(f"{what} reported turn.failed: {message!r}")
+    reported = codex_reported_model(events)
+    if reported is None:
+        ok(
+            f"probed codex {model} · {effort} once: available (the JSON stream names no model; "
+            "availability proven, identity not)"
+        )
+    elif reported != model:
+        raise Failure(f"{what} ran on {reported!r}, not the bound model")
+    else:
+        ok(
+            f"probed codex {model} · {effort} once: available (stream reports {reported})"
+        )
+
+
+# --- output ------------------------------------------------------------------------
+
+
+def provenance(
+    orchestrator: Actor,
+    actors: list[Actor],
+    publication: str,
+    sandbox: str | None,
+    report: str,
+    timeout: float = ADAPTER_TIMEOUT_SECONDS,
+) -> list[str]:
+    """The paste block, unchanged since before the skeleton wrapped it. Its
+    lines are matched whole by tests/preflight.sh and named line by line by
+    SKILL.md — so they stay byte-identical wherever render() puts them, and
+    unfenced inside the report's fenced Provenance block.
+
+    The two per-commit lines come from sinan_defs.per_commit_lines(), which owns
+    the `Sinan-Role` vocabulary that sinan-report validates against; the actor
+    lines below are pinned field-for-field to sinan_defs.trailer_fields() by
+    tests/preflight.sh, so composition and validation cannot drift apart."""
+    lines = [f"Publication: {publication}", f"Run report: {report}", ""]
+    adapters = [a for a in actors if a.launch == "adapter"]
+    if adapters:
+        lines.append(
+            "Adapter launches (self-contained prompt on stdin, host-captured output, no foreground cap):"
+        )
+        for actor in adapters:
+            lines.append(f"  {actor.role}: {adapter_command(actor, sandbox, timeout)}")
+        lines.append("")
+    lines += list(per_commit_lines())
+    for actor in [orchestrator, *actors]:
+        prefix = f"Sinan-{actor.label}"
+        lines.append(f"{prefix}-Runtime: {RUNTIMES[actor.runtime]}")
+        if actor.launch != "—":
+            lines.append(f"{prefix}-Launch: {actor.launch}")
+        lines.append(f"{prefix}-Model: {actor.model}")
+        lines.append(f"{prefix}-Effort: {actor.effort}")
+    return lines
+
+
+def render(
+    orchestrator: Actor,
+    actors: list[Actor],
+    publication: str,
+    landing_authority: str,
+    sandbox: str | None,
+    report: str,
+    branch: str,
+    stamp: str,
+    base: str,
+    timeout: float = ADAPTER_TIMEOUT_SECONDS,
+    rounds_bound: tuple[int, int] | None = None,
+) -> str:
+    """The run report skeleton (SKILL.md §7), whole, for the orchestrator to
+    write to `report` once §2 has created the branch. Preflight runs before
+    that branch exists and refuses to run once it does, so it prints this
+    document rather than writing it, and creates nothing.
+
+    The header's `Run report:` is backticked and the Provenance block's is
+    not: a branch slug's `~` reads as strikethrough in running Markdown, while
+    the block's lines are matched whole by their consumers.
+
+    `base` arrives from base_ref() already in its final form (`origin/<default>`,
+    `<default>`, or the full `refs/...` ref when a colliding ref makes the short
+    form ambiguous) — because §2 cuts the branch from this name one step
+    later."""
+    lines = [
+        f"# sinan-run — {branch}",
+        "",
+        "**Status:** in progress",
+        f"**UTC start:** {stamp[:4]}-{stamp[4:6]}-{stamp[6:11]}:{stamp[11:13]}Z",
+        f"**Base:** `{base}`",
+        f"**Branch:** `{branch}`",
+        f"**Run report:** `{report}`",
+        f"**Landing authority:** {landing_authority}",
+    ]
+    if rounds_bound is not None:
+        lines.append(
+            f"**Round budget:** {format_rounds(rounds_bound)} "
+            f"(soft cap {rounds_bound[0]}, hard cap {rounds_bound[1]}; Rounds binding)"
+        )
+    lines += [
+        "**Task:** <the tracker entry id, or the accepted task statement>",
+        "**Iteration cap:** <N, and the reason it was chosen>",
+        "",
+        "## Actors",
+        "",
+        "| Role | Runtime | Model | Effort | Launch |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for actor in [orchestrator, *actors]:
+        lines.append(
+            f"| {actor.label} | {RUNTIMES[actor.runtime]} | {actor.model} | {actor.effort} | {actor.launch} |"
+        )
+    lines += [
+        "",
+        "## Acceptance contract",
+        "",
+        "<the entry's Done-when, or the criteria accepted for a free-text task>",
+        "",
+        "## Iterations",
+        "",
+        "## Findings history",
+        "",
+        "## Cost",
+        "",
+        "| Round | Wall clock | Suite runs | Tokens | Net diff delta | File-set widening | Defensive share | Contract-case share |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "",
+        "## What this run measured about the loop",
+        "",
+        "## Still specific to this task's shape",
+        "",
+        "## Proposed improvements",
+        "",
+        "## Landing",
+        "",
+        "## Provenance",
+        "",
+        "For the skeleton use `Sinan-Iteration: 0/<N>` and "
+        f"`Sinan-Role: {_sinan_defs.ORCHESTRATOR_ROLE}`. Keep the actor fields below.",
+        "",
+        "```",
+    ]
+    lines += provenance(orchestrator, actors, publication, sandbox, report, timeout)
+    lines += ["```"]
+    return "\n".join(lines) + "\n"
+
+
+# --- main ------------------------------------------------------------------------------
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Deterministic sinan-run preflight.")
+    parser.add_argument(
+        "--repo", type=Path, help="host repository (default: the current checkout)"
+    )
+    parser.add_argument(
+        "--check-lessons", action="store_true",
+        help="only check whether this worktree's bound lessons directory is empty",
+    )
+    parser.add_argument(
+        "--stamp",
+        action="store_true",
+        help="only project the Claude bindings onto the agent frontmatter",
+    )
+    parser.add_argument(
+        "--from",
+        dest="agents_from",
+        type=Path,
+        help="--stamp: read Claude agent definitions here (default: <repo>/.claude/agents)",
+    )
+    parser.add_argument(
+        "--to",
+        dest="agents_to",
+        type=Path,
+        help="--stamp: write them here (default: in place)",
+    )
+    parser.add_argument("--orchestrator-runtime", choices=tuple(RUNTIMES))
+    parser.add_argument("--orchestrator-model")
+    parser.add_argument("--orchestrator-effort", choices=EFFORTS)
+    publication = parser.add_mutually_exclusive_group()
+    publication.add_argument(
+        "--pr", dest="publication", action="store_const", const="pr"
+    )
+    publication.add_argument(
+        "--no-pr", dest="publication", action="store_const", const="none"
+    )
+    # reserved: selecting it is a named preflight failure, never a usage error
+    # and never silently none or pr
+    publication.add_argument(
+        "--gh", dest="publication", action="store_const", const="gh"
+    )
+    landing = parser.add_mutually_exclusive_group()
+    landing.add_argument(
+        "--land",
+        dest="auto_land",
+        action="store_const",
+        const="on",
+        help="locally land a clean pass onto the default branch (overrides Auto-land: off)",
+    )
+    landing.add_argument(
+        "--no-land",
+        dest="auto_land",
+        action="store_const",
+        const="off",
+        help="leave a clean pass on its branch without landing (overrides Auto-land: on)",
+    )
+    parser.add_argument(
+        "--branch",
+        help="the loop branch §2 will create; names the run "
+        "report, so always required, and must be free",
+    )
+    parser.add_argument(
+        "--sandbox",
+        choices=CODEX_SANDBOXES,
+        help="optional override for Codex adapter roles (defaults by role)",
+    )
+    parser.add_argument("--probe-timeout-seconds", type=float, default=120.0)
+    args = parser.parse_args(argv)
+
+    if args.repo is None:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            check=False,
+        )
+        args.repo = (
+            Path(os.fsdecode(top.stdout.rstrip(b"\r\n")))
+            if top.returncode == 0
+            else Path.cwd()
+        )
+    args.repo = args.repo.resolve()
+    if not args.repo.is_dir():
+        parser.error(f"--repo is not a directory: {args.repo}")
+
+    if args.check_lessons:
+        if any(
+            value != parser.get_default(key) for key, value in vars(args).items()
+            if key not in ("repo", "check_lessons")
+        ):
+            parser.error("--check-lessons accepts only --repo")
+    elif args.stamp:
+        if args.branch is not None:
+            parser.error("--branch applies only without --stamp")
+        if args.sandbox is not None:
+            parser.error("--sandbox applies only without --stamp")
+        if args.auto_land is not None:
+            parser.error("--land/--no-land apply only without --stamp")
+        if args.agents_from is None:
+            args.agents_from = args.repo / ".claude" / "agents"
+        if args.agents_to is None:
+            args.agents_to = args.agents_from
+        args.agents_from = args.agents_from.resolve()
+        args.agents_to = args.agents_to.resolve()
+    else:
+        missing = [
+            flag
+            for flag, value in (
+                ("--orchestrator-runtime", args.orchestrator_runtime),
+                ("--orchestrator-model", args.orchestrator_model),
+                ("--orchestrator-effort", args.orchestrator_effort),
+                ("--branch", args.branch),
+            )
+            if not value
+        ]
+        if missing:
+            parser.error(f"{', '.join(missing)} required (or --stamp)")
+        if args.agents_from is not None or args.agents_to is not None:
+            parser.error("--from/--to apply only with --stamp")
+        if args.probe_timeout_seconds <= 0:
+            parser.error("--probe-timeout-seconds must be greater than zero")
+    return args
+
+
+def stamp_only(args: argparse.Namespace, bindings: dict[str, str]) -> int:
+    actors = resolve_roles(bindings)
+    if not any(a.runtime == "claude" for a in actors):
+        log("no Claude role bound; nothing to stamp")
+    stamped = stamp_claude_definitions(args.agents_from, args.agents_to, actors)
+    if stamped:
+        sys.stdout.write("".join(f"{name}\n" for name in stamped))
+    elif any(a.runtime == "claude" for a in actors):
+        log("frontmatter already matches the bindings; nothing stamped")
+    return 0
+
+
+def preflight(args: argparse.Namespace, bindings: dict[str, str]) -> int:
+    version = ".".join(str(n) for n in sys.version_info[:3])
+    ok(f"python3 {version} (>= 3.11)")
+    validate_selection(
+        "orchestrator",
+        args.orchestrator_runtime,
+        args.orchestrator_model,
+        args.orchestrator_effort,
+    )
+    orchestrator = Actor(
+        "orchestrator",
+        args.orchestrator_runtime,
+        args.orchestrator_model,
+        args.orchestrator_effort,
+        "—",
+    )
+    ok(
+        f"orchestrator: {orchestrator.runtime} · {orchestrator.model} · {orchestrator.effort}"
+    )
+
+    # Minted here, not at render: §7 records this stamp as the loop's start, and
+    # the probes and the push dry-run below take minutes. It also puts the
+    # `Run reports` binding's check — and the branch invariant the path rests
+    # on — where every other binding check is: before anything slow, and before
+    # anything mutates.
+    check_branch(args.repo, args.branch)
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%MZ")
+    report = report_path(args.repo, bindings, args.branch, stamp)
+    ok(f"report path minted: {report}")
+    gate = gate_command(bindings)
+    ok(f"verification gate: {gate}" if gate else "verification gate: none bound")
+
+    default = check_default_branch(args.repo, bindings)
+    base, why = base_ref(args.repo, default)
+    ok(f"base branch: {base}" + (f" ({why})" if why else ""))
+    check_worktrees_binding(args.repo, bindings)
+    auto_land_bound = bound_auto_land(bindings)
+    publication = resolve_publication(args.publication, bindings)
+    landing_authority = resolve_landing_authority(
+        publication, args.auto_land, auto_land_bound
+    )
+    timeout_bound = bound_timeout(bindings)
+    timeout = timeout_bound if timeout_bound is not None else ADAPTER_TIMEOUT_SECONDS
+    if timeout_bound is not None:
+        ok(f"adapter timeout: {format_timeout(timeout)}s (Timeout binding)")
+    rounds_bound = bound_rounds(bindings)
+    if rounds_bound is not None:
+        ok(
+            f"round budget: {format_rounds(rounds_bound)} "
+            f"(soft cap {rounds_bound[0]}, hard cap {rounds_bound[1]}; Rounds binding)"
+        )
+
+    actors = resolve_roles(bindings, orchestrator.runtime)
+
+    has_codex_adapter = any(
+        a.runtime == "codex" and a.launch == "adapter" for a in actors
+    )
+    if args.sandbox is not None and not has_codex_adapter:
+        raise Failure(
+            "--sandbox applies only when a role is a Codex adapter launch"
+        )
+
+    pair_note = validate_role_pair({a.role: a.selection for a in actors})
+    if pair_note:
+        log(pair_note)
+
+    agents = args.repo / ".claude" / "agents"
+    stamped = stamp_claude_definitions(agents, agents, actors)
+    if stamped:
+        native = any(a.runtime == "claude" and a.launch == "native" for a in actors)
+        raise Failure(
+            "stamped "
+            + ", ".join(f".claude/agents/{name}" for name in stamped)
+            + " from .sinan/bindings.md — commit the stamp before creating the worktree"
+            + (
+                ", restart the runtime (native definitions load at session start)"
+                if native
+                else ""
+            )
+            + ", then re-run sinan-preflight"
+        )
+    for actor in actors:
+        if actor.runtime == "codex":
+            check_codex_definition(args.repo, actor)
+        elif actor.runtime == "agy":
+            check_agy_definition(args.repo, actor)
+
+    check_native_claude_env(actors)
+    for actor in actors:
+        if actor.launch == "adapter":
+            check_adapter(args.repo, actor, args.sandbox)
+
+    if publication == "pr":
+        publication = check_publication(args.repo, default, args.branch)
+
+    # One probe per distinct (runtime, model, effort) selection that is not
+    # the orchestrator's own; a failed probe is a hard failure, never retried.
+    probed: set[tuple[str, str, str]] = set()
+    for actor in actors:
+        if actor.selection == orchestrator.selection:
+            ok(
+                f"{actor.label} selection {actor.model} · {actor.effort} is the orchestrator's own: proven by the active session"
+            )
+            continue
+        if actor.selection in probed:
+            continue
+        probed.add(actor.selection)
+        probe(
+            actor.runtime,
+            actor.model,
+            actor.effort,
+            args.repo,
+            args.probe_timeout_seconds,
+        )
+
+    log(
+        f"ok — preflight passed; stdout is the run report skeleton — write it to {report} "
+        "once the branch exists, and take the commit trailers from its Provenance block"
+    )
+    write_out(
+        render(
+            orchestrator,
+            actors,
+            publication,
+            landing_authority,
+            args.sandbox,
+            report,
+            args.branch,
+            stamp,
+            base,
+            timeout,
+            rounds_bound,
+        )
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    bindings_path = args.repo / ".sinan" / "bindings.md"
+    try:
+        if bindings_path.is_file():
+            bindings = read_bindings(bindings_path)
+        elif args.stamp or args.check_lessons:
+            bindings = {}
+        else:
+            raise Failure(
+                f"{bindings_path} not found — run install.sh, then sinan-setup"
+            )
+        if args.check_lessons:
+            print("empty" if empty_lessons_directory(args.repo, bindings) else "recall")
+            return 0
+        if args.stamp:
+            return stamp_only(args, bindings)
+        return preflight(args, bindings)
+    except (Failure, BindingError, DefinitionError) as exc:
+        log(f"FAIL {exc}")
+        return 1
+    except (OSError, UnicodeError) as exc:
+        log(f"error: {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

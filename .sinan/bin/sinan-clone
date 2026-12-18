@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Make a disposable mutable copy of a loop worktree for reviewer mutation work.
+#
+#   .sinan/bin/sinan-clone <worktree> <copy>
+#
+# `git clone --no-hardlinks <worktree> <copy>`, then prove the shared worktree
+# untouched: its HEAD, branch, and `git status --porcelain` are captured before
+# and compared after, and the copy must sit on the same commit. Never `cp -a`:
+# the copy's `.git` is a pointer file back at the shared repository, so a
+# checkout inside the copy detaches the shared worktree's HEAD. A measured run
+# hit that twice, the second time after a written brief forbade it; this
+# script removes the choice. Prints the copy's path on stdout.
+#
+# Both status reads — the dirty guard and that untouched proof — go through
+# read_status_record below, because `git status` reports a path it could not
+# open on stderr and still exits 0 with an empty record: a guard testing only
+# the captured output reads a tree git could not look at as a clean one, and
+# the before/after comparison then compares two empty strings and proves
+# nothing.
+#
+# The two halves are not symmetric, and this comment claimed they were for a
+# round: fixing the guard alone does leave the proof vacuous, because the
+# proof's own two reads still compare two empty strings. Fixing the proof
+# alone does not leave the guard vacuous — the pre-clone snapshot reads a
+# superset of the guard's state (default untracked mode against the guard's
+# --untracked-files=no) and runs before `git clone`, so an unreadable tree is
+# still refused and nothing is cloned. What a reverted guard changes is which
+# stop names it, so each stop's `what` tail is distinct, and every
+# tests/clone.sh case that greps the prefix the two stops share asserts its
+# own stop's tail beside it.
+#
+# The bound on both, and it is stated rather than closed here: a submodule
+# whose *root* git cannot enter is skipped in silence — empty record, empty
+# stderr, exit 0 — so no classifier of git's stderr can reach that state, and
+# a change made under such a submodule while the clone runs goes unseen.
+# Measured on git 2.55.0, in a superproject whose one submodule at `mod`
+# carries an uncommitted change:
+#
+#   chmod 000 mod
+#   git status --porcelain --untracked-files=no   # ` M mod` gone, no stderr, exit 0
+#
+# sinan-land answers that state with a second observer over the index's
+# gitlinks (find_unreadable_root); this script has no counterpart to it.
+
+set -euo pipefail
+
+made_copy=""   # set once the clone exists, so a later stop takes it with it
+fail() {
+  [[ -z "$made_copy" ]] || rm -rf "$made_copy"
+  echo "sinan-clone: $*" >&2
+  exit 1
+}
+note() { echo "sinan-clone: $*" >&2; }
+
+# The first non-empty line of git's own error, so a stop stays one line.
+first_line() {  # $1: captured stderr
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "${line//[[:space:]]/}" ]] || { printf '%s' "$line"; return 0; }
+  done <<< "$1"
+}
+
+# sinan_defs.py's classifier (`is_unreadable_status_line`, shared by
+# bin/sinan-land and bin/sinan-land-squash), kept as a standalone Bash copy
+# here because bin/sinan-clone stays pure Bash. Change one and change the other
+# in the same commit — tests/portability.sh enforces behavioral parity across
+# every positive and negative arm, because tests/clone.sh stages only the two
+# shapes an unreadable directory reaches: the `could not open directory`
+# prefix and the bare `": Permission denied"` tail, each of which it kills a
+# mutation to. The `warning:*|error:*|fatal:*` arm and the symlink-loop tail
+# are staged in tests/land.sh alone, and dropping either from this copy leaves
+# tests/clone.sh green.
+unreadable_line() {  # $1: one line of git status' stderr
+  local line="$1"
+  case "$line" in
+    "warning: could not open directory '"*) return 0 ;;
+    warning:*|error:*|fatal:*)              return 1 ;;
+  esac
+  case "$line" in
+    *": Permission denied"|*": Too many levels of symbolic links") return 0 ;;
+  esac
+  return 1
+}
+
+# Set as a global by a top-level call, never inside a command substitution:
+# fail() in a subshell exits only the subshell, and the stop would be lost —
+# which is the very way the unreadable tree got past both of these reads.
+#
+# Where this parts from sinan-land's function of the same name — three places,
+# and these are all of them:
+#
+#  1. There, a record already in hand always makes an unreadable path a note
+#     rather than a stop, because the caller's own accurate stop still stands.
+#     Here that is true of one caller and false of the other, so which it is
+#     arrives as an argument. The guard has its own accurate stop — a
+#     non-empty record refuses the clone for uncommitted changes, and a path
+#     git could not open does not make ` M f` untrue — so it passes `note`.
+#     The snapshot has none: it exists to claim the whole tree is unchanged,
+#     and a record git could not read all of says nothing about the rest, so
+#     it passes `stop`.
+#  2. sinan-land meets an unreadable submodule *root* with a second observer
+#     over the index's gitlinks (find_unreadable_root); this script has no
+#     counterpart, so it clones a tree a landing refuses. The header above
+#     states that bound and the state that reaches it.
+#  3. A stop here names git's first non-blank stderr line (first_line);
+#     sinan-land names the most severe prefixed one (git_error: fatal, then
+#     error, then warning). That is observable, not cosmetic — with `warning:
+#     unable to access ... Permission denied` ahead of `fatal: index file
+#     corrupt`, this script names the warning as the reason for a failure the
+#     fatal caused. It is accepted rather than fixed: the line is a diagnostic
+#     inside a stop that already names the directory and what went unproven.
+#
+# Every fact in a stop is one this run saw, which is what 1's argument buys:
+# the stop below says the record is empty, and it is only reached where it is.
+status_record=""
+read_status_record() {  # $1: directory, $2: what an unreadable tree leaves
+                        # unproven; $3: note|stop, what an unreadable path
+                        # means when a record is already in hand; rest: git
+                        # status flags
+  local dir="$1" what="$2" in_hand="$3" errfile status_err unreadable="" line=""
+  shift 3
+  status_record=""
+  errfile="$(mktemp "${TMPDIR:-/tmp}/sinan-clone.XXXXXX")" \
+    || fail "could not create a temporary file for git status' stderr — $what"
+  if ! status_record="$(LC_ALL=C git -C "$dir" status --porcelain "$@" 2>"$errfile")"; then
+    status_err="$(cat "$errfile")"; rm -f "$errfile"
+    fail "git status failed in $dir: $(first_line "$status_err") — $what"
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if unreadable_line "$line"; then unreadable="$line"; break; fi
+  done < "$errfile"
+  rm -f "$errfile"
+  [[ -n "$unreadable" ]] || return 0
+  # A record in hand is not an empty one, and neither the note nor the stop
+  # may say it is: the guard is not the only caller that can reach this arm
+  # with a record — the snapshot's own read counts untracked files, which the
+  # guard's --untracked-files=no read never refused.
+  if [[ -n "$status_record" ]]; then
+    if [[ "$in_hand" == note ]]; then
+      note "git status could not read all of $dir: $unreadable — the state it did record is not necessarily all there is"
+      return 0
+    fi
+    fail "git status could not read all of $dir: $unreadable — the state it did record is not necessarily all there is; $what"
+  fi
+  fail "git status could not read $dir: $unreadable — it skips such a path, exits 0 and answers an empty record, so nothing here proves the tree; $what"
+}
+
+if (( $# != 2 )); then
+  echo "usage: sinan-clone <worktree> <copy>" >&2
+  exit 2
+fi
+worktree="$1"; copy="$2"
+
+if ! git -C "$worktree" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "sinan-clone: not a git worktree: $worktree" >&2
+  exit 2
+fi
+if [[ -e "$copy" ]]; then
+  echo "sinan-clone: refusing to overwrite an existing path: $copy" >&2
+  exit 2
+fi
+# A copy inside the worktree would land in the shared tree as untracked
+# files — noise in every status, and one `git add -A` from committing it.
+top="$(cd "$(git -C "$worktree" rev-parse --show-toplevel)" && pwd -P)"
+copy_parent="$(cd "$(dirname "$copy")" 2>/dev/null && pwd -P)" || {
+  echo "sinan-clone: the copy's parent directory does not exist: $(dirname "$copy")" >&2
+  exit 2
+}
+if [[ "$copy_parent" == "$top" || "$copy_parent" == "$top"/* ]]; then
+  echo "sinan-clone: refusing to clone inside the worktree itself: $copy" >&2
+  echo "            pick a path outside $top" >&2
+  exit 2
+fi
+read_status_record "$worktree" \
+  "cannot prove the shared worktree clean; nothing was cloned" note --untracked-files=no
+if [[ -n "$status_record" ]]; then
+  echo "sinan-clone: the shared worktree has uncommitted changes; a clone carries only" >&2
+  echo "            committed history — commit them first, or review the committed tip" >&2
+  exit 1
+fi
+
+snapshot_state=""
+snapshot() {  # $1: what an unreadable tree leaves unproven
+  local head branch
+  head="$(git -C "$worktree" rev-parse HEAD)" \
+    || fail "could not read the shared worktree's HEAD — $1"
+  branch="$(git -C "$worktree" symbolic-ref -q HEAD || echo detached)"
+  read_status_record "$worktree" "$1" stop
+  snapshot_state="$head"$'\n'"$branch"$'\n'"$status_record"
+}
+snapshot "the shared worktree cannot be proven untouched; nothing was cloned"
+before="$snapshot_state"
+
+git clone --quiet --no-hardlinks "$worktree" "$copy"
+made_copy="$copy"
+
+snapshot "the shared worktree cannot be proven untouched by the clone; the copy was removed"
+after="$snapshot_state"
+if [[ "$after" != "$before" ]]; then
+  rm -rf "$copy"
+  echo "sinan-clone: the shared worktree changed during the clone — stop and inspect it:" >&2
+  diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") >&2 || true
+  exit 1
+fi
+head="${before%%$'\n'*}"   # the HEAD the snapshot guarded
+if [[ "$(git -C "$copy" rev-parse HEAD)" != "$head" ]]; then
+  rm -rf "$copy"
+  echo "sinan-clone: the copy is not at the worktree's HEAD $head" >&2
+  exit 1
+fi
+echo "$copy"

@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""Read-only mechanical pre-verdict and workspace checks for sinan-run.
+
+Standalone script (design decision 21; not a mode on sinan-preflight, per
+design decision 12's mode-accretion rule). Complements `sinan-report check`
+(which owns the committed run-report check) and `sinan-report provenance`
+(which owns `Sinan-*` trailers) with these deterministic checks:
+
+    sinan-verify workspace  --repo <worktree> --expected-tip <sha>
+                           [--primary <dir> --default-branch <name>
+                            --expected-default <sha>]
+    sinan-verify citations  --repo <dir> --range <base>..<head> [--all-files]
+    sinan-verify merge-candidate --repo <dir> --default <full-ref> --branch <full-ref>
+    sinan-verify tree-match --repo <dir> --expected-tree <40-hex> [--rev HEAD]
+                           [--ignore-dir <rel-path>]...
+    sinan-verify skip-diff  --base <file> --head <file> [--pattern <regex>]
+
+Exit codes: 0 passed, 1 verification refusal naming every failure on stderr,
+2 usage or environment error. Standard library only; Python 3.11+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+MIN_PYTHON = (3, 11)
+if sys.version_info < MIN_PYTHON:
+    sys.stderr.buffer.write(b"sinan-verify: Python 3.11+ is required\n")
+    raise SystemExit(2)
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_MISSING_DEFS_MSG = (
+    b"sinan-verify: sinan_defs.py is missing beside this script "
+    b"(.sinan/bin/ must ship whole)\n"
+)
+if not (_SCRIPT_DIR / "sinan_defs.py").is_file():
+    sys.stderr.buffer.write(_MISSING_DEFS_MSG)
+    raise SystemExit(2)
+
+sys.path.insert(0, str(_SCRIPT_DIR))
+try:
+    _sinan_defs = importlib.import_module("sinan_defs")
+except ModuleNotFoundError as exc:
+    if exc.name == "sinan_defs":
+        sys.stderr.buffer.write(_MISSING_DEFS_MSG)
+        raise SystemExit(2) from None
+    raise
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+GLOB_META_RE = re.compile(r"[*?\[\]]")
+HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+CITATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:@-])"
+    r"(?P<path>(?:\.?[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+)"
+    r":(?P<start>[0-9]+)(?:-(?P<end>[0-9]+))?"
+    r"(?![A-Za-z0-9_:-])"
+)
+DOC_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".rst"})
+GIT_PATHSPEC_ENV_VARS = (
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+)
+
+
+class Failure(Exception):
+    """A verification check failed: exit 1."""
+
+
+class Usage(Exception):
+    """A CLI argument or environment error: exit 2."""
+
+
+def write_out(text: str) -> None:
+    """Write UTF-8/surrogateescape bytes so ASCII stdio never fails on raw paths."""
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", "surrogateescape"))
+        buf.flush()
+    else:
+        sys.stdout.write(text)
+
+
+def write_err(text: str) -> None:
+    """Write UTF-8/surrogateescape bytes so ASCII stdio never fails on raw paths."""
+    buf = getattr(sys.stderr, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", "surrogateescape"))
+        buf.flush()
+    else:
+        sys.stderr.write(text)
+
+
+def _encode_git_arg(arg: str | bytes) -> bytes:
+    return arg if isinstance(arg, bytes) else os.fsencode(arg)
+
+
+def _format_git_arg(arg: str | bytes) -> str:
+    return arg.decode("utf-8", "surrogateescape") if isinstance(arg, bytes) else arg
+
+
+def git(repo: Path, *args: str | bytes) -> str:
+    cmd = [
+        b"git",
+        b"-C",
+        os.fsencode(repo),
+        *(_encode_git_arg(a) for a in args),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "surrogateescape").strip()
+        rendered = " ".join(_format_git_arg(a) for a in args)
+        raise Failure(f"git {rendered} failed ({proc.returncode}): {err}")
+    return proc.stdout.decode("utf-8", "surrogateescape")
+
+
+def git_optional(repo: Path, *args: str | bytes) -> str:
+    cmd = [
+        b"git",
+        b"-C",
+        os.fsencode(repo),
+        *(_encode_git_arg(a) for a in args),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", "surrogateescape").strip()
+
+
+def git_raw(repo: Path, *args: str | bytes) -> subprocess.CompletedProcess[bytes]:
+    try:
+        cmd = [
+            b"git",
+            b"-C",
+            os.fsencode(repo),
+            *(_encode_git_arg(a) for a in args),
+        ]
+    except UnicodeEncodeError as exc:
+        raise Usage(f"cannot encode git argument under current locale: {exc}") from exc
+    env = os.environ.copy()
+    for var in GIT_PATHSPEC_ENV_VARS:
+        env.pop(var, None)
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+
+
+def require_repo(value: str, label: str = "--repo") -> Path:
+    repo = Path(value)
+    if not repo.is_dir():
+        raise Usage(f"{label} is not a directory: {value}")
+    if git_optional(repo, "rev-parse", "--is-inside-work-tree") != "true":
+        raise Usage(f"{label} is not a git worktree: {value}")
+    return repo
+
+
+# --- workspace ---------------------------------------------------------------
+
+
+def cmd_workspace(args: argparse.Namespace) -> int:
+    repo = require_repo(args.repo, "--repo")
+    primary_flags = (args.primary, args.default_branch, args.expected_default)
+    if any(primary_flags) and not all(primary_flags):
+        raise Usage(
+            "--primary, --default-branch, and --expected-default must be "
+            "provided together"
+        )
+    primary = require_repo(args.primary, "--primary") if args.primary else None
+
+    problems: list[str] = []
+
+    actual_tip = git(repo, "rev-parse", "--verify", "HEAD").strip()
+    expected_tip = git_optional(
+        repo, "rev-parse", "--verify", "--quiet", f"{args.expected_tip}^{{commit}}"
+    )
+    if not expected_tip:
+        problems.append(
+            f"expected tip {args.expected_tip!r} does not name a commit in {repo}"
+        )
+    elif actual_tip != expected_tip:
+        problems.append(
+            f"branch tip is {actual_tip[:12]}, expected {expected_tip[:12]} "
+            "(stray commit or rewrite)"
+        )
+    else:
+        write_out(f"ok   tip matches {actual_tip[:12]}\n")
+
+    dirty = git(repo, "--no-optional-locks", "status", "--porcelain").splitlines()
+    if dirty:
+        for line in dirty:
+            write_err(f"  dirty: {line}\n")
+        problems.append(f"worktree {repo} is not clean: {len(dirty)} path(s)")
+    else:
+        write_out("ok   worktree is clean\n")
+
+    cfg_name = git_optional(repo, "config", "--get", "user.name")
+    cfg_email = git_optional(repo, "config", "--get", "user.email")
+    tip_author = git(repo, "log", "-1", "--format=%an%x1f%ae", "HEAD").rstrip("\r\n")
+    tip_name, _, tip_email = tip_author.partition("\x1f")
+    if not cfg_name or not cfg_email or cfg_name != tip_name or cfg_email != tip_email:
+        problems.append(
+            f"git identity '{cfg_name} <{cfg_email}>' does not match branch "
+            f"tip author '{tip_name} <{tip_email}>'"
+        )
+    else:
+        write_out(
+            f"ok   git identity matches branch history ({cfg_name} <{cfg_email}>)\n"
+        )
+
+    if primary is not None:
+        actual_def = git_optional(
+            primary,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{args.default_branch}^{{commit}}",
+        )
+        expected_def = git_optional(
+            primary,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{args.expected_default}^{{commit}}",
+        )
+        if not actual_def:
+            problems.append(
+                f"default branch {args.default_branch!r} does not resolve in {primary}"
+            )
+        elif not expected_def:
+            problems.append(
+                f"expected default {args.expected_default!r} does not resolve in {primary}"
+            )
+        elif actual_def != expected_def:
+            problems.append(
+                f"primary {args.default_branch} moved: "
+                f"{expected_def[:12]} -> {actual_def[:12]}"
+            )
+        else:
+            write_out(
+                f"ok   primary {args.default_branch} unchanged at {actual_def[:12]}\n"
+            )
+
+    if problems:
+        for problem in problems:
+            write_err(f"sinan-verify: {problem}\n")
+        return 1
+    return 0
+
+
+# --- citations ---------------------------------------------------------------
+
+
+def split_range(spec: str) -> tuple[str, str]:
+    if "..." in spec:
+        base, head = spec.split("...", 1)
+    elif ".." in spec:
+        base, head = spec.split("..", 1)
+    else:
+        raise Usage(f"--range must be <base>..<head>, got: {spec!r}")
+    if not base or not head:
+        raise Usage(f"--range must name both ends, got: {spec!r}")
+    return base, head
+
+
+def fenced_line_numbers(text: str) -> set[int]:
+    """Return 1-based line numbers inside delimiter-aware Markdown code fences."""
+    return _sinan_defs.fenced_line_numbers(text)
+
+
+def parse_added_diff_lines(diff_text: str) -> list[tuple[str, int, str]]:
+    """Return `(path, line_no, text)` for every added line in a unified diff."""
+    added: list[tuple[str, int, str]] = []
+    current_file: str | None = None
+    new_line = 0
+    old_remaining = 0
+    new_remaining = 0
+
+    for raw_line in _sinan_defs.split_lf_lines(diff_text):
+        if old_remaining == 0 and new_remaining == 0:
+            if raw_line.startswith("diff --git "):
+                current_file = None
+                continue
+            if raw_line.startswith("+++ "):
+                target_header = raw_line[4:].rstrip("\t")
+                if target_header == "/dev/null":
+                    current_file = None
+                elif target_header.startswith("b/"):
+                    current_file = target_header[2:]
+                else:
+                    current_file = target_header
+                continue
+            if raw_line.startswith("--- "):
+                continue
+            if raw_line.startswith("@@ "):
+                m_hunk = HUNK_RE.match(raw_line)
+                if m_hunk:
+                    old_remaining = (
+                        int(m_hunk.group(1)) if m_hunk.group(1) is not None else 1
+                    )
+                    new_line = int(m_hunk.group(2))
+                    new_remaining = (
+                        int(m_hunk.group(3)) if m_hunk.group(3) is not None else 1
+                    )
+                continue
+            continue
+
+        if raw_line.startswith("\\"):
+            continue
+        if raw_line.startswith("-"):
+            if old_remaining > 0:
+                old_remaining -= 1
+            continue
+        if raw_line.startswith(" ") or (
+            raw_line == "" and old_remaining > 0 and new_remaining > 0
+        ):
+            if old_remaining > 0:
+                old_remaining -= 1
+            if new_remaining > 0:
+                new_remaining -= 1
+            new_line += 1
+            continue
+        if not raw_line.startswith("+"):
+            continue
+        if new_remaining > 0:
+            new_remaining -= 1
+        if current_file is None:
+            continue
+        added.append((current_file, new_line, raw_line[1:]))
+        new_line += 1
+
+    return added
+
+
+def cmd_citations(args: argparse.Namespace) -> int:
+    repo = require_repo(args.repo, "--repo")
+    base_ref, head_ref = split_range(args.range)
+    if not git_optional(
+        repo, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"
+    ):
+        raise Failure(f"base ref {base_ref!r} does not name a commit in {repo}")
+    if not git_optional(
+        repo, "rev-parse", "--verify", "--quiet", f"{head_ref}^{{commit}}"
+    ):
+        raise Failure(f"head ref {head_ref!r} does not name a commit in {repo}")
+
+    tracked_files = {
+        path
+        for path in git(repo, "ls-tree", "-z", "-r", "--name-only", head_ref).split(
+            "\x00"
+        )
+        if path
+    }
+    top_dirs = {p.split("/", 1)[0] for p in tracked_files if "/" in p}
+    extensionless_dirs = {
+        p.rsplit("/", 1)[0]
+        for p in tracked_files
+        if "/" in p and "." not in p.rsplit("/", 1)[1]
+    }
+
+    line_counts: dict[str, int] = {}
+    fences_cache: dict[str, set[int]] = {}
+    head_ref_bytes = os.fsencode(head_ref)
+
+    def get_line_count(path: str) -> int:
+        if path not in line_counts:
+            content = git(
+                repo, "show", head_ref_bytes + b":" + _sinan_defs._to_fs_bytes(path)
+            )
+            line_counts[path] = len(_sinan_defs.split_lf_lines(content))
+        return line_counts[path]
+
+    def get_fenced(path: str) -> set[int]:
+        if path not in fences_cache:
+            if (
+                Path(path).suffix.lower() in {".md", ".markdown"}
+                and path in tracked_files
+            ):
+                content = git(
+                    repo,
+                    "show",
+                    "--textconv",
+                    head_ref_bytes + b":" + _sinan_defs._to_fs_bytes(path),
+                )
+                fences_cache[path] = fenced_line_numbers(content)
+            else:
+                fences_cache[path] = set()
+        return fences_cache[path]
+
+    diff_text = git(
+        repo,
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "-c",
+        "diff.interHunkContext=0",
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        args.range,
+    )
+
+    checked = 0
+    touched_files: set[str] = set()
+    problems: list[str] = []
+
+    for current_file, src_line, line_text in parse_added_diff_lines(diff_text):
+        if not args.all_files and Path(current_file).suffix.lower() not in DOC_SUFFIXES:
+            continue
+        if src_line in get_fenced(current_file):
+            continue
+
+        added_text = URL_RE.sub("", line_text)
+        for match in CITATION_RE.finditer(added_text):
+            raw_path = match.group("path")
+            target = raw_path.removeprefix("./")
+            if target.isdigit():
+                continue
+            start = int(match.group("start"))
+            end_str = match.group("end")
+            end = int(end_str) if end_str is not None else None
+            cited = f"{start}-{end}" if end is not None else str(start)
+
+            if target in tracked_files:
+                checked += 1
+                touched_files.add(current_file)
+                nlines = get_line_count(target)
+                if start < 1:
+                    problems.append(
+                        f"{current_file}:{src_line} -> {target}:{cited} (invalid line 0)"
+                    )
+                elif end is not None and end < start:
+                    problems.append(
+                        f"{current_file}:{src_line} -> {target}:{cited} (invalid range)"
+                    )
+                elif start > nlines or (end is not None and end > nlines):
+                    problems.append(
+                        f"{current_file}:{src_line} -> {target}:{cited} "
+                        f"(has {nlines} lines)"
+                    )
+            elif "/" in target:
+                top = target.split("/", 1)[0]
+                parent, base = target.rsplit("/", 1)
+                if top in top_dirs and ("." in base or parent in extensionless_dirs):
+                    checked += 1
+                    touched_files.add(current_file)
+                    problems.append(
+                        f"{current_file}:{src_line} -> {target}:{cited} (missing)"
+                    )
+
+    if problems:
+        for problem in problems:
+            write_err(f"sinan-verify: broken citation: {problem}\n")
+        return 1
+    write_out(
+        f"ok   {checked} citation(s) verified across {len(touched_files)} file(s)\n"
+    )
+    return 0
+
+
+# --- tree-match --------------------------------------------------------------
+
+
+def normalize_ignore_dir(raw: str) -> str:
+    if "\x00" in raw:
+        raise Usage(f"invalid --ignore-dir {raw!r}: NUL byte is not allowed")
+    if not raw or not raw.strip():
+        raise Usage(f"invalid --ignore-dir {raw!r}: path must not be empty")
+    if "\\" in raw:
+        raise Usage(
+            f"invalid --ignore-dir {raw!r}: backslash separators are not allowed"
+        )
+    if raw.startswith("/"):
+        raise Usage(
+            f"invalid --ignore-dir {raw!r}: path must be repository-relative, not absolute"
+        )
+    if raw.startswith(":") or ":(" in raw:
+        raise Usage(
+            f"invalid --ignore-dir {raw!r}: git pathspec magic is not allowed"
+        )
+    if GLOB_META_RE.search(raw) is not None:
+        raise Usage(
+            f"invalid --ignore-dir {raw!r}: glob metacharacters are not allowed"
+        )
+    normalized = raw.rstrip("/")
+    segments = normalized.split("/")
+    if not normalized or any(seg in ("", ".", "..") for seg in segments):
+        raise Usage(
+            f"invalid --ignore-dir {raw!r}: must be a normalized relative directory path"
+        )
+    return normalized
+
+
+def prune_nested_ignore_dirs(dirs: list[str]) -> list[str]:
+    unique = list(dict.fromkeys(dirs))
+    pruned: list[str] = []
+    for candidate in unique:
+        if any(
+            other != candidate and candidate.startswith(f"{other}/")
+            for other in unique
+        ):
+            continue
+        pruned.append(candidate)
+    return pruned
+
+
+def _ls_tree_entries(
+    repo: Path, tree_sha: str, paths: list[str]
+) -> dict[bytes, tuple[bytes, bytes, bytes]]:
+    proc = git_raw(
+        repo,
+        "ls-tree",
+        "-z",
+        "-d",
+        "--full-tree",
+        tree_sha,
+        "--",
+        *(f":(literal){path}" for path in paths),
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "surrogateescape").strip()
+        raise Failure(f"git ls-tree failed ({proc.returncode}) for {tree_sha}: {err}")
+    entries: dict[bytes, tuple[bytes, bytes, bytes]] = {}
+    for record in proc.stdout.split(b"\x00"):
+        if not record:
+            continue
+        meta, sep, path_b = record.partition(b"\t")
+        if not sep:
+            continue
+        parts = meta.split(b" ", 2)
+        if len(parts) == 3:
+            entries[path_b] = (parts[0], parts[1], parts[2])
+    return entries
+
+
+def cmd_merge_candidate(args: argparse.Namespace) -> int:
+    """Write only Git objects. A commit lets snapshot gates test the combined tree."""
+    repo = require_repo(args.repo, "--repo")
+
+    def tip(ref: str) -> str:
+        if not ref.startswith(("refs/heads/", "refs/remotes/")):
+            raise Usage(f"expected a full local or remote-tracking branch ref, got {ref!r}")
+        return git(repo, "show-ref", "--verify", "--hash", ref).strip()
+
+    default, branch = tip(args.default), tip(args.branch)
+    try:
+        tree = _sinan_defs.merge_result_tree(repo, default, branch)
+    except ValueError as exc:
+        raise Failure(str(exc)) from exc
+    branch_tree = git(repo, "rev-parse", f"{branch}^{{tree}}").strip()
+    candidate = branch
+    if tree != branch_tree:
+        candidate = git(
+            repo, "-c", "user.name=Sinan", "-c", "user.email=sinan@example.invalid",
+            "commit-tree", tree, "-p", default, "-p", branch, "-m", "Prospective merge for verification",
+        ).strip()
+    write_out(
+        f"default={default}\ndefault_tree={git(repo, 'rev-parse', default + '^{tree}').strip()}\n"
+        f"branch={branch}\nbranch_tree={branch_tree}\ngate_commit={candidate}\ngate_tree={tree}\n"
+    )
+    return 0
+
+
+def cmd_tree_match(args: argparse.Namespace) -> int:
+    repo = require_repo(args.repo, "--repo")
+    expected = args.expected_tree.strip().lower()
+    if HEX40_RE.fullmatch(expected) is None:
+        raise Usage(
+            f"--expected-tree must be a full 40-character hex SHA, got: {args.expected_tree!r}"
+        )
+    ignore_dirs = prune_nested_ignore_dirs(
+        [normalize_ignore_dir(raw) for raw in (args.ignore_dir or [])]
+    )
+    actual = git_optional(
+        repo, "rev-parse", "--verify", "--quiet", f"{args.rev}^{{tree}}"
+    )
+    if not actual:
+        raise Failure(f"{args.rev!r} does not name a tree in {repo}")
+    if not ignore_dirs:
+        if actual != expected:
+            raise Failure(
+                f"tree mismatch for {args.rev}: actual {actual} != expected {expected}"
+            )
+        write_out(f"ok   tree matches for {args.rev}: {actual}\n")
+        return 0
+
+    expected_tree = git_optional(
+        repo, "rev-parse", "--verify", "--quiet", f"{expected}^{{tree}}"
+    )
+    if expected_tree != expected:
+        raise Failure(f"expected tree {expected!r} does not name a tree in {repo}")
+
+    ignored_desc = ", ".join(ignore_dirs)
+    pathspecs = [":(top)", *(f":(top,exclude,literal){d}/" for d in ignore_dirs)]
+    diff_proc = git_raw(
+        repo,
+        "diff",
+        "--quiet",
+        "--no-relative",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        expected,
+        actual,
+        "--",
+        *pathspecs,
+    )
+    if diff_proc.returncode == 1:
+        raise Failure(
+            f"tree mismatch for {args.rev}: actual {actual} != expected {expected} "
+            f"(ignoring {ignored_desc})"
+        )
+    if diff_proc.returncode != 0:
+        err = diff_proc.stderr.decode("utf-8", "surrogateescape").strip()
+        raise Failure(
+            f"git diff failed ({diff_proc.returncode}) comparing {expected} and {actual}: {err}"
+        )
+
+    exp_entries = _ls_tree_entries(repo, expected, ignore_dirs)
+    act_entries = _ls_tree_entries(repo, actual, ignore_dirs)
+    for path_b in exp_entries.keys() | act_entries.keys():
+        exp_entry = exp_entries.get(path_b)
+        act_entry = act_entries.get(path_b)
+        exp_is_dir = exp_entry is None or exp_entry[1] == b"tree"
+        act_is_dir = act_entry is None or act_entry[1] == b"tree"
+        if not (exp_is_dir and act_is_dir) and exp_entry != act_entry:
+            raise Failure(
+                f"tree mismatch for {args.rev}: actual {actual} != expected {expected} "
+                f"(ignoring {ignored_desc})"
+            )
+
+    write_out(
+        f"ok   tree matches for {args.rev}: {actual} (ignoring {ignored_desc})\n"
+    )
+    return 0
+
+
+# --- skip-diff ---------------------------------------------------------------
+
+
+def read_skips(path_str: str, pattern: re.Pattern[str] | None) -> Counter[str]:
+    path = Path(path_str)
+    if not path.is_file():
+        raise Usage(f"skip file is not a readable file: {path_str}")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise Usage(f"cannot read skip file {path_str}: {exc}") from exc
+    counts: Counter[str] = Counter()
+    for raw_line in text.splitlines():
+        line = ANSI_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        line = re.sub(r"\s+", " ", line)
+        if pattern is not None and pattern.search(line) is None:
+            continue
+        counts[line] += 1
+    return counts
+
+
+def cmd_skip_diff(args: argparse.Namespace) -> int:
+    pattern: re.Pattern[str] | None = None
+    if args.pattern is not None:
+        try:
+            pattern = re.compile(args.pattern)
+        except re.error as exc:
+            raise Usage(f"invalid --pattern regex {args.pattern!r}: {exc}") from exc
+    base_counts = read_skips(args.base, pattern)
+    head_counts = read_skips(args.head, pattern)
+    added = head_counts - base_counts
+    removed = base_counts - head_counts
+    if added:
+        write_err(
+            f"sinan-verify: {sum(added.values())} new skip reason(s) "
+            f"(base: {sum(base_counts.values())}, head: {sum(head_counts.values())}):\n"
+        )
+        for reason in sorted(added):
+            write_err(f"  +{added[reason]}  {reason}\n")
+        return 1
+    write_out(
+        f"ok   no new skip reasons (base: {sum(base_counts.values())}, "
+        f"head: {sum(head_counts.values())}, removed: {sum(removed.values())})\n"
+    )
+    return 0
+
+
+# --- CLI ---------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sinan-verify",
+        description="Read-only mechanical pre-verdict and workspace checks.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    ws = sub.add_parser(
+        "workspace",
+        help="verify branch tip, clean tree, git identity, and optional primary default SHA",
+    )
+    ws.add_argument("--repo", required=True)
+    ws.add_argument("--expected-tip", required=True)
+    ws.add_argument("--primary")
+    ws.add_argument("--default-branch")
+    ws.add_argument("--expected-default")
+    ws.set_defaults(handler=cmd_workspace)
+
+    cit = sub.add_parser(
+        "citations",
+        help="verify added file:line citations in a commit range resolve in bounds",
+    )
+    cit.add_argument("--repo", required=True)
+    cit.add_argument("--range", required=True)
+    cit.add_argument("--all-files", action="store_true")
+    cit.set_defaults(handler=cmd_citations)
+
+    mc = sub.add_parser("merge-candidate", help="prepare a gate commit for a prospective merge without moving refs")
+    mc.add_argument("--repo", required=True)
+    mc.add_argument("--default", required=True)
+    mc.add_argument("--branch", required=True)
+    mc.set_defaults(handler=cmd_merge_candidate)
+
+    tm = sub.add_parser(
+        "tree-match",
+        help="verify rev^{tree} equals an expected 40-hex tree SHA for verdict reuse",
+    )
+    tm.add_argument("--repo", required=True)
+    tm.add_argument("--expected-tree", required=True)
+    tm.add_argument("--rev", default="HEAD")
+    tm.add_argument(
+        "--ignore-dir",
+        action="append",
+        default=[],
+        help="repository-relative directory subtree to ignore when comparing trees (repeatable)",
+    )
+    tm.set_defaults(handler=cmd_tree_match)
+
+    sd = sub.add_parser(
+        "skip-diff",
+        help="compare skip reasons between base and head test runs",
+    )
+    sd.add_argument("--base", required=True)
+    sd.add_argument("--head", required=True)
+    sd.add_argument("--pattern")
+    sd.set_defaults(handler=cmd_skip_diff)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.handler(args)
+    except Failure as exc:
+        write_err(f"sinan-verify: {exc}\n")
+        return 1
+    except Usage as exc:
+        write_err(f"sinan-verify: {exc}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

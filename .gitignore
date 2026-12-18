@@ -1,0 +1,13 @@
+# .sinan/ is sinan's state in its own repository, same as in any host
+# (issue #9): the tracker and run reports are evidence nothing regenerates,
+# bindings.md is sinan-setup's answers, and untracked bin/ scripts are
+# invisible to worktrees and clones. Commit it all; only the version stamp
+# is regenerable.
+.sinan/version
+.worktrees/
+tests/.scratch/
+node_modules/
+banteg/
+.devcontainer/
+.devc/
+.matrix/

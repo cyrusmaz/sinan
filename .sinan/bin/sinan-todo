@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""The tracker's mechanics: one file per item under .sinan/todo/, and one
+directory per state it can be in (design decision 10, extended by 15).
+
+    .sinan/bin/sinan-todo [--repo <dir>] resolve <arg>
+    .sinan/bin/sinan-todo [--repo <dir>] list [--tag <t>]
+    .sinan/bin/sinan-todo [--repo <dir>] search <text>
+    .sinan/bin/sinan-todo [--repo <dir>] add <slug>
+    .sinan/bin/sinan-todo [--repo <dir>] close <id>
+    .sinan/bin/sinan-todo [--repo <dir>] withdraw <id>
+    .sinan/bin/sinan-todo [--repo <dir>] promote <id>
+    .sinan/bin/sinan-todo [--repo <dir>] check [<rev>]
+
+Why this is a script and not skill prose (design decision 11, applying 9):
+every step here is deterministic, and every one was a defect while it lived
+in prose. The `.sinan/bindings.md` grammar lives once in `sinan_defs.py`
+beside this script (design decisions 12 and 17, amended), retiring the
+second Bash parser.
+
+Exit: 0 done, 1 refused — a state the caller must stop on, 2 usage error.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+# Never write bytecode into the host's .sinan/bin/.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sinan_defs  # noqa: E402  (sibling module under bin/)
+
+TODO = ".sinan/todo"
+DONE = f"{TODO}/done"
+PARKED = f"{TODO}/parked"
+WITHDRAWN = f"{TODO}/withdrawn"
+BINDINGS = ".sinan/bindings.md"
+
+# The four states an entry can be in, each one a directory, in the order every
+# listing and every conflict message uses them (design decision 15).
+STATES = ("open", "closed", "parked", "withdrawn")
+STATE_DIRS = {
+    "open": TODO,
+    "closed": DONE,
+    "parked": PARKED,
+    "withdrawn": WITHDRAWN,
+}
+
+DEFAULT_TAGS = sinan_defs.DEFAULT_TAGS
+
+ID_PREFIX_RE = re.compile(r"^[0-9]{8}-")
+ID_STEM_RE = re.compile(r"^[0-9]{8}-.")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+FM_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*:")
+
+USAGE = """\
+usage: sinan-todo [--repo <dir>] <command>
+
+  resolve <arg>    what an argument names: an entry's state, or free-text
+  list [--tag <t>] open entries, priority first and unset last, newest first
+                   within a priority: <id><TAB><What><TAB>p<priority><TAB><tags>
+  search <text>    fixed-string scan of every entry, in every state
+  add <slug>       file a new entry, body on stdin, and commit it
+  close <id>       move a finished entry into done/, and commit it
+  withdraw <id>    move an entry that produced nothing into withdrawn/
+  promote <id>     move a parked proposal into the open set
+  check [<rev>]    no ID is in two tracker states at once — in <rev> if one is
+                   named, else in the working tree
+"""
+
+
+class Stop(Exception):
+    """Controlled exit carrying a status code."""
+
+    def __init__(self, code: int):
+        super().__init__(str(code))
+        self.code = code
+
+
+def write_out(text: str) -> None:
+    sys.stdout.buffer.write(text.encode("utf-8", "surrogateescape"))
+    sys.stdout.buffer.flush()
+
+
+def write_err(text: str) -> None:
+    sys.stderr.buffer.write(text.encode("utf-8", "surrogateescape"))
+    sys.stderr.buffer.flush()
+
+
+def usage() -> None:
+    write_err(USAGE)
+
+
+def die(message: str, code: int = 1) -> None:
+    write_err(f"sinan-todo: {message}\n")
+    raise Stop(code)
+
+
+def usage_err(message: str) -> None:
+    write_err(f"sinan-todo: {message}\n\n")
+    usage()
+    raise Stop(2)
+
+
+def rel_of(state: str, eid: str) -> str:
+    return f"{STATE_DIRS[state]}/{eid}.md"
+
+
+def have(root: Path, rel: str) -> bool:
+    return (root / rel).is_file()
+
+
+def git_run(
+    root: Path | None,
+    *args: str,
+    capture_stderr: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    cmd = ["git"]
+    if root is not None:
+        cmd.extend(["-C", str(root)])
+    cmd.extend(args)
+    try:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if capture_stderr else None,
+            check=False,
+        )
+    except OSError as exc:
+        die(f"cannot run git: {exc}", 2)
+        raise AssertionError("unreachable")
+
+
+def resolve_root(repo: str | None) -> Path:
+    if repo is not None:
+        repo_path = Path(repo)
+        if not repo_path.is_dir():
+            die(f"--repo is not a directory: {repo}", 2)
+        proc = git_run(repo_path, "rev-parse", "--show-toplevel")
+        if proc.returncode != 0:
+            die(f"--repo is not inside a git repository: {repo}", 2)
+    else:
+        proc = git_run(None, "rev-parse", "--show-toplevel")
+        if proc.returncode != 0:
+            die("not inside a git repository — the tracker is versioned with the repo", 2)
+    return Path(os.fsdecode(proc.stdout.rstrip(b"\r\n")))
+
+
+def split_tags(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+class TagResolver:
+    """Lazy loader for the host's `Tags` binding through `sinan_defs`.
+
+    Resolved on first use, and only where a decision depends on the vocabulary:
+    `add`, `promote`, and `list --tag`. `check`, `resolve`, `search`, `close`,
+    and `withdraw` never consult it (design decision 17).
+    """
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.resolved = False
+        self.tags: tuple[str, ...] = DEFAULT_TAGS
+        self.source = "sinan-todo's built-in default"
+
+    def ensure(self) -> None:
+        if self.resolved:
+            return
+        self.resolved = True
+        bindings_path = self.root / BINDINGS
+        unreadable = (
+            f"{BINDINGS} is not a readable file — a dangling symlink, a "
+            "directory, or one this user cannot read — so the tag vocabulary "
+            "it may declare cannot be read either; repair it rather than "
+            "filing against a set that may not be this host's"
+        )
+        try:
+            os.lstat(bindings_path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            die(unreadable)
+        if not bindings_path.is_file():
+            die(unreadable)
+        try:
+            raw = bindings_path.read_bytes()
+        except OSError:
+            die(unreadable)
+        if b"\x00" in raw:
+            die(
+                f"{BINDINGS} holds a NUL byte, so nothing can read it as text "
+                "— repair the file rather than filing against a set that may "
+                "not be this host's"
+            )
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            die(
+                f"{BINDINGS} does not decode as UTF-8, so its readers cannot "
+                "agree on what it says — a non-UTF-8 editor is the usual cause; "
+                "repair the file rather than filing against a set that may not "
+                "be this host's"
+            )
+        try:
+            declared = sinan_defs.bound_tags(sinan_defs.parse_bindings(text))
+        except sinan_defs.BindingError as exc:
+            die(str(exc))
+            return
+        if declared is not None:
+            self.tags = declared
+            self.source = f"the Tags binding in {BINDINGS}"
+
+
+def split_lines_lf(text: str) -> list[str]:
+    if text.endswith("\n"):
+        text = text[:-1]
+    return text.split("\n")
+
+
+def extract_frontmatter(text: str) -> list[str]:
+    lines = split_lines_lf(text)
+    if not lines:
+        return []
+    fm: list[str] = []
+    for line in lines[1:]:
+        if line == "---":
+            break
+        fm.append(line)
+    return fm
+
+
+def fm_field(fm_lines: list[str], key: str) -> str:
+    prefix = f"{key}:"
+    for line in fm_lines:
+        if line.startswith(prefix):
+            return line[len(prefix) :].strip()
+    return ""
+
+
+def fm_has_key(fm_lines: list[str], key: str) -> bool:
+    prefix = f"{key}:"
+    return any(line.startswith(prefix) for line in fm_lines)
+
+
+def check_frontmatter(body: str) -> None:
+    lines = split_lines_lf(body)
+    if not lines or lines[0] != "---":
+        die("the entry must open with a --- frontmatter block")
+    closed = False
+    for line in lines[1:]:
+        if line == "---":
+            closed = True
+            break
+        if FM_KEY_RE.match(line) is None:
+            die(
+                "the entry's frontmatter holds a line that is not `key: value` "
+                "— flat scalars only, no nesting and no lists"
+            )
+    if not closed:
+        die("the entry's frontmatter block is never closed by a --- line")
+
+
+def check_tags(fm_lines: list[str], where: str, tag_resolver: TagResolver) -> None:
+    tag_resolver.ensure()
+    tags_raw = fm_field(fm_lines, "tags")
+    if not tags_raw:
+        die(
+            f"{where} carries no tags: — one comma-separated line, from: "
+            f"{' '.join(tag_resolver.tags)} ({tag_resolver.source})"
+        )
+    for tag in split_tags(tags_raw):
+        if tag not in tag_resolver.tags:
+            die(
+                f"{tag} is not a tracker tag. The set is: "
+                f"{' '.join(tag_resolver.tags)} — {tag_resolver.source}"
+            )
+
+
+def check_agent_priority(fm_lines: list[str], where: str) -> None:
+    prio = fm_field(fm_lines, "priority")
+    if prio:
+        die(
+            f"{where} sets priority: {prio} — an agent leaves priority: unset, "
+            "whatever the value. Ranking is the user's call at the time they "
+            "read the backlog."
+        )
+
+
+def normalize(arg: str) -> str:
+    a = arg.strip()
+    a = a.removeprefix("./")
+    a = a.removeprefix(f"{TODO}/")
+    a = a.removeprefix("done/")
+    a = a.removeprefix("parked/")
+    a = a.removeprefix("withdrawn/")
+    a = a.removesuffix(".md")
+    a = a.removeprefix("TODO-")
+    return a
+
+
+def state_of(root: Path, arg: str) -> list[str]:
+    if "/" in arg:
+        return []
+    found: list[str] = []
+    for state in STATES:
+        if have(root, rel_of(state, arg)):
+            found.append(state)
+    return found
+
+
+def cmd_resolve(root: Path, args: list[str]) -> int:
+    if len(args) != 1:
+        usage_err("resolve takes exactly one argument")
+    arg = normalize(args[0])
+    states = state_of(root, arg)
+    if not states:
+        if ID_PREFIX_RE.match(arg):
+            die(
+                f"{arg} is ID-shaped but names no entry — a mistyped ID, not a "
+                "task. sinan-todo search '<slug>' finds entries by name."
+            )
+        if not any(ch.isspace() for ch in arg):
+            hits: list[str] = []
+            seen: set[str] = set()
+            for state in STATES:
+                state_path = root / STATE_DIRS[state]
+                if not state_path.is_dir():
+                    continue
+                for entry in sorted(state_path.iterdir()):
+                    if not entry.name.endswith(".md") or not entry.is_file():
+                        continue
+                    eid = entry.name[:-3]
+                    if ID_STEM_RE.match(eid) is None:
+                        continue
+                    slug = eid[9:]
+                    if not (slug == arg or ("-" in arg and arg in slug)):
+                        continue
+                    if eid not in seen:
+                        seen.add(eid)
+                        hits.append(eid)
+            if hits:
+                if len(hits) == 1:
+                    die(
+                        f"{arg} names no entry, but it is part of the ID "
+                        f"{hits[0]} — a name for that entry, not a task. "
+                        f"Re-run with the full ID: sinan-todo resolve {hits[0]}"
+                    )
+                die(
+                    f"{arg} names no entry, and is part of {len(hits)} IDs: "
+                    f"{' '.join(hits)} — re-run with the full ID of the one "
+                    "you mean."
+                )
+    state_str = " ".join(states) if states else "free-text"
+    write_out(f"state={state_str}\n")
+    for state in states:
+        write_out(f"path={rel_of(state, arg)}\n")
+    if not states or states == ["open"]:
+        return 0
+    if states == ["closed"]:
+        die(
+            f"{arg} is closed — a closed entry is not work. "
+            f"Read {rel_of('closed', arg)} for its Resolution."
+        )
+    if states == ["parked"]:
+        die(
+            f"{arg} is parked — a proposal awaiting evidence, not open work. "
+            f"Read {rel_of('parked', arg)}, and sinan-todo promote {arg} if the "
+            "evidence has arrived."
+        )
+    if states == ["withdrawn"]:
+        die(
+            f"{arg} is withdrawn — a closure that produced nothing, not work. "
+            f"Read {rel_of('withdrawn', arg)} for why it was withdrawn."
+        )
+    die(
+        f"{arg} is {' and '.join(states)} at once — an unresolved merge, not "
+        "work. Merge the copies (sinan-todo-close) before anything else."
+    )
+    return 1
+
+
+def cmd_list(root: Path, args: list[str], tag_resolver: TagResolver) -> int:
+    want_tag = ""
+    tag_given = False
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--tag":
+            tag_resolver.ensure()
+            if i + 1 >= len(args):
+                usage_err(
+                    f"--tag takes a tag: {' '.join(tag_resolver.tags)} — "
+                    f"{tag_resolver.source}"
+                )
+            want_tag = args[i + 1]
+            tag_given = True
+            i += 2
+        elif token.startswith("--tag="):
+            want_tag = token[len("--tag=") :]
+            tag_given = True
+            i += 1
+        else:
+            usage_err(f"list takes no arguments other than --tag <tag>: {token}")
+    if tag_given:
+        tag_resolver.ensure()
+        if want_tag not in tag_resolver.tags:
+            label = want_tag or "an empty --tag value"
+            die(
+                f"{label} is not a tracker tag. The set is: "
+                f"{' '.join(tag_resolver.tags)} — {tag_resolver.source}",
+                2,
+            )
+    todo_dir = root / TODO
+    if not todo_dir.is_dir():
+        return 0
+    names = sorted(
+        (p.name for p in todo_dir.iterdir() if p.name.endswith(".md") and p.is_file()),
+        reverse=True,
+    )
+    rows: list[tuple[str, str, str, str, str]] = []
+    for name in names:
+        eid = name[:-3]
+        text = (todo_dir / name).read_bytes().decode("utf-8", "surrogateescape")
+        what = ""
+        for line in split_lines_lf(text):
+            if line.startswith("**What.** "):
+                what = line[len("**What.** ") :]
+                break
+        fm = extract_frontmatter(text)
+        prio = fm_field(fm, "priority")
+        tags_val = fm_field(fm, "tags")
+        if tag_given and want_tag not in split_tags(tags_val):
+            continue
+        sort_key = prio if prio else "9"
+        rows.append((sort_key, eid, what, prio or "-", tags_val))
+    rows.sort(key=lambda row: row[0])
+    for _, eid, what, prio_disp, tags_val in rows:
+        write_out(f"{eid}\t{what}\tp{prio_disp}\t{tags_val}\n")
+    return 0
+
+
+def cmd_search(root: Path, args: list[str]) -> int:
+    if len(args) != 1:
+        usage_err("search takes exactly one argument")
+    needle = args[0]
+    todo_dir = root / TODO
+    if not todo_dir.is_dir():
+        return 0
+    needle_bytes = needle.encode("utf-8", "surrogateescape")
+    matches: set[str] = set()
+    for dirpath, _dirnames, filenames in os.walk(todo_dir):
+        base = Path(dirpath)
+        for fname in filenames:
+            path = base / fname
+            if not path.is_file():
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if needle_bytes in data:
+                matches.add(path.relative_to(root).as_posix())
+    for state in STATES:
+        state_path = root / STATE_DIRS[state]
+        if not state_path.is_dir():
+            continue
+        for entry in state_path.iterdir():
+            if entry.name.endswith(".md") and entry.is_file() and needle in entry.name:
+                matches.add(entry.relative_to(root).as_posix())
+    for rel in sorted(matches):
+        write_out(f"{rel}\n")
+    return 0
+
+
+def cmd_add(root: Path, args: list[str], tag_resolver: TagResolver) -> int:
+    if len(args) != 1:
+        usage_err("add takes exactly one argument, the slug")
+    slug = args[0]
+    if sys.stdin.isatty():
+        usage_err("add reads the entry body on stdin")
+    if ID_PREFIX_RE.match(slug):
+        die(
+            f"pass the slug alone — the date is stamped for you: "
+            f"sinan-todo add {slug.split('-', 1)[1]}",
+            2,
+        )
+    if SLUG_RE.fullmatch(slug) is None:
+        die(f"slug must be lowercase letters, digits and hyphens: {slug}", 2)
+    eid = f"{date.today().strftime('%Y%m%d')}-{slug}"
+    rel = rel_of("open", eid)
+
+    raw_body = sys.stdin.buffer.read()
+    if not raw_body.rstrip(b"\n"):
+        die("refusing to file an empty entry", 2)
+    body = raw_body.decode("utf-8", "surrogateescape")
+    check_frontmatter(body)
+    fm = extract_frontmatter(body)
+    check_tags(fm, "the entry", tag_resolver)
+    check_agent_priority(fm, "the entry")
+
+    if git_run(root, "check-ignore", "-q", "--", rel).returncode == 0:
+        die(
+            f"git ignores {rel}, so nothing filed there survives: it is "
+            "invisible to every worktree, sinan-todo close cannot move an "
+            "untracked file, and git clean takes it silently. Un-ignore "
+            f"{TODO}/ and file it again."
+        )
+    existing = state_of(root, eid)
+    if existing:
+        if existing == ["open"]:
+            die(f"{rel} already exists — extend that entry rather than overwriting it")
+        if existing == ["closed"]:
+            die(
+                f"{eid} is already closed at {rel_of('closed', eid)} — filing "
+                "it again makes one ID open and closed at once. Pick a "
+                "different slug."
+            )
+        if len(existing) == 1:
+            st = existing[0]
+            die(
+                f"{eid} is already {st} at {rel_of(st, eid)} — filing it again "
+                "makes one ID present in two tracker states at once. Pick a "
+                "different slug."
+            )
+        die(
+            f"{eid} is already {' and '.join(existing)} at once — reconcile "
+            "that (sinan-todo check) before filing anything under the slug."
+        )
+    if git_run(root, "ls-files", "--cached", "--error-unmatch", "--", rel).returncode == 0:
+        die(
+            f"{rel} is in git's index but missing from the worktree — restore "
+            "or unstage it rather than refiling over it"
+        )
+
+    (root / TODO).mkdir(parents=True, exist_ok=True)
+    out_bytes = raw_body if raw_body.endswith(b"\n") else raw_body + b"\n"
+    (root / rel).write_bytes(out_bytes)
+    if git_run(root, "add", "--", rel, capture_stderr=False).returncode != 0:
+        die(f"could not stage {rel}")
+    if (
+        git_run(
+            root, "commit", "-q", "-m", f"todo: add {eid}", "--", rel,
+            capture_stderr=False,
+        ).returncode
+        != 0
+    ):
+        die(f"could not commit {rel} — the entry is written and staged, so commit it by hand")
+    write_out(f"id={eid}\npath={rel}\n")
+    return 0
+
+
+def move_entry(
+    root: Path,
+    verb: str,
+    from_state: str,
+    to_state: str,
+    eid: str,
+    tag_resolver: TagResolver,
+) -> int:
+    states = state_of(root, eid)
+    if states != [from_state]:
+        if not states:
+            die(f"no entry {eid} — nothing at {rel_of(from_state, eid)}")
+        if states == [to_state]:
+            die(f"{eid} is already {to_state} at {rel_of(to_state, eid)}")
+        if len(states) > 1:
+            die(
+                f"{eid} is {' and '.join(states)} at once — merge the copies "
+                f"before {verb} (sinan-todo check)"
+            )
+        st = states[0]
+        die(
+            f"{eid} is {st} at {rel_of(st, eid)}, not {from_state} — "
+            f"{verb} moves a {from_state} entry"
+        )
+    src = rel_of(from_state, eid)
+    dst = rel_of(to_state, eid)
+
+    if git_run(root, "ls-files", "--error-unmatch", "--", src).returncode != 0:
+        die(f"{src} is not tracked by git, so it cannot be moved or shared — commit it first")
+    staged_diff = git_run(root, "diff", "--cached", "--quiet", "--", src).returncode != 0
+    wt_diff = git_run(root, "diff", "--quiet", "--", src).returncode != 0
+    if staged_diff and wt_diff:
+        die(
+            f"{src} is staged with content that matches neither HEAD nor the "
+            f"worktree — commit or unstage that version before {verb}, or it "
+            "is silently lost"
+        )
+
+    text = (root / src).read_bytes().decode("utf-8", "surrogateescape")
+    check_frontmatter(text)
+    fm = extract_frontmatter(text)
+    lines = split_lines_lf(text)
+    if to_state == "closed":
+        if not (fm_has_key(fm, "completed") and fm_has_key(fm, "by")):
+            die(
+                f"{src} carries no completed:/by: frontmatter — record the "
+                "closure on the entry (in the frontmatter block) before moving it"
+            )
+        if not any(line.startswith("**Resolution.**") for line in lines):
+            die(
+                f"{src} carries no **Resolution.** line — record what was "
+                "actually done before moving it"
+            )
+    elif to_state == "withdrawn":
+        if fm_has_key(fm, "completed"):
+            die(
+                f"{src} carries completed:, so it would be filed as a "
+                "completion — a withdrawal completed nothing. Replace "
+                "completed: with withdrawn:, or close it instead."
+            )
+        if not (fm_has_key(fm, "withdrawn") and fm_has_key(fm, "by")):
+            die(
+                f"{src} carries no withdrawn:/by: frontmatter — record the "
+                "withdrawal on the entry (in the frontmatter block) before "
+                "moving it; a withdrawn entry never carries completed:, because "
+                "it completed nothing"
+            )
+        if not any(line.startswith("**Resolution.** withdrawn — ") for line in lines):
+            die(
+                f"{src} carries no `**Resolution.** withdrawn — <why>` line — "
+                "record why it was withdrawn before moving it"
+            )
+    elif to_state == "open":
+        check_tags(fm, src, tag_resolver)
+
+    if git_run(root, "ls-files", "--cached", "--error-unmatch", "--", dst).returncode == 0:
+        die(
+            f"{dst} is in git's index but missing from the worktree — this ID "
+            f"was already {to_state}. Restore it (git checkout -- {dst}) and "
+            "merge the copies (sinan-todo check) instead of overwriting it."
+        )
+
+    (root / STATE_DIRS[to_state]).mkdir(parents=True, exist_ok=True)
+    if git_run(root, "mv", "--", src, dst, capture_stderr=False).returncode != 0:
+        die(f"could not move {src} to {dst}")
+    if (
+        git_run(
+            root, "commit", "-q", "-m", f"todo: {verb} {eid}", "--", src, dst,
+            capture_stderr=False,
+        ).returncode
+        != 0
+    ):
+        die(f"could not commit the {verb} — the move is staged, so commit it by hand")
+    write_out(f"id={eid}\npath={dst}\n")
+    return 0
+
+
+def cmd_close(root: Path, args: list[str], tag_resolver: TagResolver) -> int:
+    if len(args) != 1:
+        usage_err("close takes exactly one argument, the entry ID")
+    return move_entry(root, "close", "open", "closed", normalize(args[0]), tag_resolver)
+
+
+def cmd_withdraw(root: Path, args: list[str], tag_resolver: TagResolver) -> int:
+    if len(args) != 1:
+        usage_err("withdraw takes exactly one argument, the entry ID")
+    return move_entry(root, "withdraw", "open", "withdrawn", normalize(args[0]), tag_resolver)
+
+
+def cmd_promote(root: Path, args: list[str], tag_resolver: TagResolver) -> int:
+    if len(args) != 1:
+        usage_err("promote takes exactly one argument, the entry ID")
+    return move_entry(root, "promote", "parked", "open", normalize(args[0]), tag_resolver)
+
+
+def entry_ids(root: Path, state_dir: str, rev: str | None) -> list[str]:
+    if not rev:
+        path = root / state_dir
+        if not path.is_dir():
+            return []
+        return [
+            entry.name[:-3]
+            for entry in path.iterdir()
+            if entry.name.endswith(".md") and entry.is_file()
+        ]
+    proc = git_run(root, "ls-tree", "-z", rev, "--", f"{state_dir}/", capture_stderr=False)
+    if proc.returncode != 0:
+        die(
+            f"git could not list {state_dir} in {rev} (its own error is above) "
+            "— a tracker state that cannot be read is not a tracker state that "
+            "is consistent"
+        )
+    ids: list[str] = []
+    for record in proc.stdout.split(b"\x00"):
+        if not record:
+            continue
+        info, sep, path_bytes = record.partition(b"\t")
+        if not sep or b" blob " not in info:
+            continue
+        name = path_bytes.rsplit(b"/", 1)[-1]
+        if name.endswith(b".md"):
+            ids.append(name[:-3].decode("utf-8", "surrogateescape"))
+    return ids
+
+
+def cmd_check(root: Path, args: list[str]) -> int:
+    if len(args) > 1:
+        usage_err("check takes at most one argument, a revision")
+    rev = args[0] if args else None
+    if rev is not None:
+        if git_run(root, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}").returncode != 0:
+            die(
+                f"{rev} names no tree here, so there is no committed tracker "
+                "state to check",
+                2,
+            )
+    elif not (root / TODO).is_dir():
+        return 0
+    seen: dict[str, list[str]] = {}
+    for state in STATES:
+        for eid in entry_ids(root, STATE_DIRS[state], rev):
+            seen.setdefault(eid, []).append(state)
+    dupes = sorted((eid, st_list) for eid, st_list in seen.items() if len(st_list) > 1)
+    if not dupes:
+        return 0
+    for eid, st_list in dupes:
+        write_out(f"{eid} {' '.join(st_list)}\n")
+    die(
+        "the IDs above are in more than one tracker state at once, with every "
+        "state named beside the ID. No copy wins — merge them: keep the copy "
+        "whose state records the outcome, carry over what exists only in the "
+        "other, then git rm the other. Where both record one (closed withdrawn) "
+        "or neither does (open parked), sinan-todo-close's 'Merge hazard' "
+        "section names the copy to keep for that pair."
+    )
+    return 1
+
+
+def extract_repo_option(argv: list[str]) -> tuple[str | None, list[str]]:
+    """Extract `--repo <dir>` / `--repo=<dir>` from anywhere before `--`."""
+    repo: str | None = None
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            rest.extend(argv[i + 1 :])
+            break
+        if token == "--repo":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                usage_err("--repo takes a non-empty directory")
+            repo = argv[i + 1]
+            i += 2
+        elif token.startswith("--repo="):
+            value = token[len("--repo=") :]
+            if not value:
+                usage_err("--repo takes a non-empty directory")
+            repo = value
+            i += 1
+        else:
+            rest.append(token)
+            i += 1
+    return repo, rest
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        repo, rest = extract_repo_option(raw_argv)
+        if not rest:
+            usage()
+            return 2
+        if rest[0] in ("-h", "--help", "help"):
+            usage()
+            return 0
+        root = resolve_root(repo)
+        tag_resolver = TagResolver(root)
+        sub = rest[0]
+        sub_args = rest[1:]
+        if sub == "resolve":
+            return cmd_resolve(root, sub_args)
+        if sub == "list":
+            return cmd_list(root, sub_args, tag_resolver)
+        if sub == "search":
+            return cmd_search(root, sub_args)
+        if sub == "add":
+            return cmd_add(root, sub_args, tag_resolver)
+        if sub == "close":
+            return cmd_close(root, sub_args, tag_resolver)
+        if sub == "withdraw":
+            return cmd_withdraw(root, sub_args, tag_resolver)
+        if sub == "promote":
+            return cmd_promote(root, sub_args, tag_resolver)
+        if sub == "check":
+            return cmd_check(root, sub_args)
+        usage_err(f"unknown subcommand: {sub}")
+        return 2
+    except Stop as exc:
+        return exc.code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Prove a loop branch was squashed onto the default branch, fast-forward local
+default if needed, remove the worktree and local branch, and run sinan-todo check.
+
+    .sinan/bin/sinan-land-squash <branch> [--repo <dir>] [--worktree <path>]
+                                  [--default-branch <name>]
+                                  [--squash-commit <rev>]
+
+Sibling to `bin/sinan-land` (design decisions 12 and 22): keeps `sinan-land`
+single-mode and git-only for `--no-ff` merges while giving squash-landing and
+forge-squash hosts a mechanical, fail-closed cleanup path proven by two-clone
+fixtures (`tests/land-squash.sh`).
+
+Exit codes: 0 cleaned up, 1 named refusal (branch and worktree intact except on
+step-8 post-cleanup `sinan-todo check` failure), 2 usage error. Standard library
+only; Python 3.11+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+# Never write bytecode into the host's .sinan/bin/.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sinan_defs  # noqa: E402  (sibling module under bin/; enforces Python 3.11+)
+
+
+class Failure(Exception):
+    """Named refusal: exit 1."""
+
+
+class Usage(Exception):
+    """Usage or CLI error: exit 2."""
+
+
+SQUASH_EXTRA_UNREADABLE_MARKERS = (
+    "cannot open",
+    "unable to read",
+    "not a directory",
+    "i/o error",
+    "input/output error",
+)
+
+
+def write_out(text: str) -> None:
+    """Write UTF-8 bytes directly so ASCII stdio codecs never fail on non-ASCII refs."""
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", "surrogateescape"))
+        buf.flush()
+    else:
+        sys.stdout.write(text)
+
+
+def write_err(text: str) -> None:
+    """Write UTF-8 bytes directly so ASCII stdio codecs never fail or backslash-escape."""
+    buf = getattr(sys.stderr, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", "surrogateescape"))
+        buf.flush()
+    else:
+        sys.stderr.write(text)
+
+
+def note(message: str) -> None:
+    write_err(f"sinan-land-squash: {message}\n")
+
+
+def git_run(
+    cwd: Path,
+    *args: str,
+    input_bytes: bytes | None = None,
+    lc_all_c: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return sinan_defs.git_run(cwd, *args, input_bytes=input_bytes, lc_all_c=lc_all_c)
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+
+
+def git_out(cwd: Path, *args: str) -> str:
+    proc = git_run(cwd, *args)
+    if proc.returncode != 0:
+        err = sinan_defs.git_error(proc.stderr.decode("utf-8", "replace"))
+        raise Failure(f"git {' '.join(args)} failed (exit {proc.returncode}): {err}")
+    return proc.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+
+
+def git_path_out(cwd: Path, *args: str) -> str:
+    """Run git in `cwd` and decode a filesystem path with os.fsdecode (C-locale safe)."""
+    proc = git_run(cwd, *args)
+    if proc.returncode != 0:
+        err = sinan_defs.git_error(proc.stderr.decode("utf-8", "replace"))
+        raise Failure(f"git {' '.join(args)} failed (exit {proc.returncode}): {err}")
+    return os.fsdecode(proc.stdout.rstrip(b"\r\n"))
+
+
+def git_opt(cwd: Path, *args: str) -> str | None:
+    proc = git_run(cwd, *args)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+
+
+def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
+    proc = git_run(cwd, "merge-base", "--is-ancestor", ancestor, descendant)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    err = sinan_defs.git_error(proc.stderr.decode("utf-8", "replace"))
+    raise Failure(
+        f"git merge-base --is-ancestor {ancestor} {descendant} failed "
+        f"(exit {proc.returncode}): {err}"
+    )
+
+
+def abs_path(raw: str, base_cwd: Path) -> Path:
+    return sinan_defs.resolve_abs_path(raw, base_cwd)
+
+
+def parse_worktrees(toplevel: Path) -> list[tuple[Path, str | None]]:
+    """Return [(resolved_path, branch_name_or_None), ...] from porcelain output."""
+    try:
+        return sinan_defs.parse_worktrees(toplevel)
+    except RuntimeError as exc:
+        raise Failure(str(exc)) from exc
+
+
+def check_clean_tree(checkout: Path, label: str, *, include_untracked: bool) -> None:
+    args = ["--no-optional-locks", "status", "--porcelain"]
+    if not include_untracked:
+        args.append("--untracked-files=no")
+    proc = git_run(checkout, *args, lc_all_c=True)
+    stderr_text = proc.stderr.decode("utf-8", "replace")
+    if proc.returncode != 0:
+        raise Failure(f"cannot inspect {label} cleanliness: {sinan_defs.git_error(stderr_text)}")
+    for raw_line in stderr_text.split("\n"):
+        line = raw_line.rstrip("\r")
+        unreadable = sinan_defs.is_unreadable_status_line(line)
+        if not unreadable and not line.startswith(("warning:", "error:", "fatal:")):
+            low = line.lower()
+            unreadable = any(m in low for m in SQUASH_EXTRA_UNREADABLE_MARKERS)
+        if unreadable:
+            raise Failure(
+                f"{label} contains an unreadable path ({line.strip()}) — "
+                "refusing to proceed; nothing was changed or removed"
+            )
+    stdout_text = proc.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+    if stdout_text:
+        raise Failure(
+            f"{label} is not clean — commit, stash, or remove local changes "
+            "first; nothing was changed or removed"
+        )
+    # Submodule-root searchability probe (shared with sinan-land).
+    try:
+        bad_root = sinan_defs.find_unreadable_submodule_root(checkout)
+    except RuntimeError as exc:
+        raise Failure(f"cannot inspect {label} submodules: {exc}") from exc
+    if bad_root is not None:
+        raise Failure(
+            f"{label} has an unreadable submodule root at "
+            f"{sinan_defs.render_index_path(bad_root)} — nothing was changed or removed"
+        )
+
+
+def resolve_default_branch(toplevel: Path, explicit: str | None) -> tuple[str, str]:
+    try:
+        resolved, source = sinan_defs.resolve_default_branch(toplevel, explicit)
+    except sinan_defs.BindingError as exc:
+        raise Failure(str(exc)) from exc
+    if resolved is None:
+        raise Failure(
+            "could not determine the default branch — bind `Default branch` in "
+            ".sinan/bindings.md or pass --default-branch <name>"
+        )
+    return resolved, source
+
+
+def check_no_rebase_in_progress(common_dir: Path, branch: str) -> None:
+    if sinan_defs.find_rebase_in_progress(common_dir, branch) is not None:
+        raise Failure(
+            f"a rebase of {branch} is in progress — finish or abort it first; "
+            "nothing was changed or removed"
+        )
+
+
+def merge_tree_contains(toplevel: Path, base: str, ours: str, theirs: str) -> bool:
+    """True iff 3-way merging theirs into ours from base yields ours's exact tree."""
+    ours = git_out(toplevel, "rev-parse", "--verify", f"{ours}^{{commit}}")
+    ours_tree = git_out(toplevel, "rev-parse", f"{ours}^{{tree}}")
+    args = ("merge-tree", "--write-tree", "--no-messages")
+    proc = git_run(toplevel, *args, f"--merge-base={base}", ours, theirs)
+    if proc.returncode == 129:
+        # Older Git supports --write-tree but lacks --merge-base. Only
+        # delegate base selection if the pinned commits have one exact base.
+        if git_out(toplevel, "merge-base", "--all", ours, theirs) != base:
+            raise Failure(
+                "squash proof requires git merge-tree --merge-base for this "
+                "history — upgrade Git; nothing was changed or removed"
+            )
+        proc = git_run(toplevel, *args, ours, theirs)
+    if proc.returncode not in (0, 1):
+        raise Failure("git merge-tree failed: " + sinan_defs.git_error(proc.stderr.decode("utf-8", "replace")))
+    if proc.returncode != 0:
+        return False
+    first_line = proc.stdout.decode("utf-8", "replace").splitlines()
+    return bool(first_line) and first_line[0].strip() == ours_tree
+
+
+def commit_patch_id(toplevel: Path, base: str, head: str) -> str | None:
+    diff_proc = git_run(toplevel, "diff", "--no-renames", "--binary", base, head)
+    if diff_proc.returncode != 0 or not diff_proc.stdout:
+        return None
+    pid_proc = git_run(toplevel, "patch-id", "--verbatim", input_bytes=diff_proc.stdout)
+    if pid_proc.returncode != 0:
+        return None
+    line = pid_proc.stdout.decode("utf-8", "replace").strip()
+    if not line:
+        return None
+    pid = line.split()[0]
+    if pid == "0" * 40:
+        return None
+    return pid
+
+
+def prove_squash(
+    toplevel: Path,
+    branch: str,
+    branch_ref: str,
+    target_ref: str,
+    squash_commit: str | None,
+) -> tuple[str, str | None]:
+    """Prove `<branch>`'s work landed on `<target_ref>`. Return (proof, squash_sha)."""
+    mb = git_opt(toplevel, "merge-base", target_ref, branch_ref)
+    if not mb:
+        raise Failure(
+            f"{branch} shares no common ancestor with {target_ref} — cannot prove "
+            "it was squashed; nothing was changed or removed"
+        )
+
+    direct_ancestor = is_ancestor(toplevel, branch_ref, target_ref)
+    if not direct_ancestor:
+        branch_tree = git_out(toplevel, "rev-parse", f"{branch_ref}^{{tree}}")
+        mb_tree = git_out(toplevel, "rev-parse", f"{mb}^{{tree}}")
+        if branch_tree == mb_tree:
+            raise Failure(
+                f"{branch} has no net tree diff relative to merge-base {mb[:12]} "
+                "and is not an ancestor of the default branch — refusing to "
+                "delete unproved commits; nothing was changed or removed"
+            )
+
+    if squash_commit is not None:
+        squash_sha = git_opt(
+            toplevel, "rev-parse", "--verify", "--quiet", f"{squash_commit}^{{commit}}"
+        )
+        if not squash_sha:
+            raise Failure(
+                f"--squash-commit {squash_commit!r} does not name a commit — "
+                "nothing was changed or removed"
+            )
+        if not is_ancestor(toplevel, squash_sha, target_ref):
+            raise Failure(
+                f"--squash-commit {squash_sha[:12]} is not on {target_ref} — "
+                "nothing was changed or removed"
+            )
+        if is_ancestor(toplevel, squash_sha, mb):
+            raise Failure(
+                f"--squash-commit {squash_sha[:12]} predates {branch}'s merge-base "
+                f"{mb[:12]} — nothing was changed or removed"
+            )
+        if not merge_tree_contains(toplevel, mb, squash_sha, branch_ref):
+            raise Failure(
+                f"--squash-commit {squash_sha[:12]} does not contain {branch}'s "
+                "changes — nothing was changed or removed"
+            )
+        parent_sha = git_opt(
+            toplevel, "rev-parse", "--verify", "--quiet", f"{squash_sha}^1^{{commit}}"
+        )
+        if parent_sha and merge_tree_contains(toplevel, mb, parent_sha, branch_ref):
+            raise Failure(
+                f"--squash-commit {squash_sha[:12]} did not introduce {branch}'s "
+                f"changes (parent {parent_sha[:12]} already contained them) — "
+                "nothing was changed or removed"
+            )
+        return f"squash commit {squash_sha[:12]}", squash_sha
+
+    if direct_ancestor:
+        return f"direct ancestor of {target_ref}", None
+
+    if merge_tree_contains(toplevel, mb, target_ref, branch_ref):
+        # Identify the exact commit on target_ref that introduced branch_ref's
+        # changes (target_ref may have moved past the squash with unrelated
+        # follow-up commits). Walk first-parent commits in mb..target_ref until
+        # we find the transition where commit contains branch_ref and its first
+        # parent does not.
+        introduced_sha: str | None = None
+        walk = git_run(
+            toplevel, "rev-list", "--first-parent", "-n", "200", f"{mb}..{target_ref}"
+        )
+        if walk.returncode == 0:
+            for cand in walk.stdout.decode("utf-8", "replace").splitlines():
+                cand = cand.strip()
+                if not cand:
+                    continue
+                if not merge_tree_contains(toplevel, mb, cand, branch_ref):
+                    break
+                parent_sha = git_opt(
+                    toplevel, "rev-parse", "--verify", "--quiet", f"{cand}^1^{{commit}}"
+                )
+                if not parent_sha or not merge_tree_contains(toplevel, mb, parent_sha, branch_ref):
+                    introduced_sha = cand
+                    break
+        return f"3-way merge-tree into {target_ref}", introduced_sha
+
+    # Fallback when a later commit on target_ref modified lines the squash touched:
+    # locate the squash commit via verbatim patch-id, then confirm via merge-tree.
+    branch_pid = commit_patch_id(toplevel, mb, branch_ref)
+    if branch_pid:
+        log_proc = git_run(
+            toplevel,
+            "log",
+            "--first-parent",
+            "-n",
+            "200",
+            "-p",
+            "--no-renames",
+            "--binary",
+            f"{mb}..{target_ref}",
+        )
+        if log_proc.returncode == 0 and log_proc.stdout:
+            pid_proc = git_run(
+                toplevel, "patch-id", "--verbatim", input_bytes=log_proc.stdout
+            )
+            if pid_proc.returncode == 0:
+                for line in pid_proc.stdout.decode("utf-8", "replace").splitlines():
+                    parts = line.split()
+                    if len(parts) != 2 or parts[0] != branch_pid:
+                        continue
+                    cand = parts[1]
+                    if not merge_tree_contains(toplevel, mb, cand, branch_ref):
+                        continue
+                    parent_sha = git_opt(
+                        toplevel, "rev-parse", "--verify", "--quiet", f"{cand}^1^{{commit}}"
+                    )
+                    if parent_sha and merge_tree_contains(toplevel, mb, parent_sha, branch_ref):
+                        continue
+                    return f"matched squash commit {cand[:12]}", cand
+
+    raise Failure(
+        f"cannot prove {branch} was squashed into {target_ref} — unmerged or "
+        "extra commits remain on the branch; nothing was changed or removed"
+    )
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="sinan-land-squash",
+        description="Prove a loop branch was squashed onto default and clean up.",
+    )
+    parser.add_argument("branch", help="local loop branch to clean up")
+    parser.add_argument("--repo", help="primary checkout directory (default: cwd)")
+    parser.add_argument("--worktree", help="loop worktree path to remove")
+    parser.add_argument("--default-branch", help="override default branch resolution")
+    parser.add_argument("--squash-commit", help="explicit squash commit rev on default")
+    args = parser.parse_args(argv)
+    for flag_name, val in (
+        ("--repo", args.repo),
+        ("--worktree", args.worktree),
+        ("--default-branch", args.default_branch),
+        ("--squash-commit", args.squash_commit),
+    ):
+        if val is not None and not val.strip():
+            parser.error(f"{flag_name} must not be empty")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    caller_cwd = Path.cwd()
+    bin_dir = Path(__file__).resolve().parent
+    try:
+        wt_path = abs_path(args.worktree, caller_cwd) if args.worktree else None
+        if args.repo is not None:
+            repo_dir = Path(args.repo)
+            if not repo_dir.is_dir():
+                raise Usage(f"--repo is not a directory: {args.repo}")
+            if git_opt(repo_dir, "rev-parse", "--is-inside-work-tree") != "true":
+                raise Usage(f"--repo is not a git checkout: {args.repo}")
+        else:
+            repo_dir = caller_cwd
+            if git_opt(repo_dir, "rev-parse", "--is-inside-work-tree") != "true":
+                raise Usage("not inside a git checkout")
+
+        # 1. Primary checkout check (never from a linked worktree).
+        git_dir = abs_path(git_path_out(repo_dir, "rev-parse", "--git-dir"), repo_dir)
+        common_dir = abs_path(git_path_out(repo_dir, "rev-parse", "--git-common-dir"), repo_dir)
+        if git_dir != common_dir:
+            raise Failure(
+                f"{repo_dir} is a linked worktree, not the primary checkout — "
+                "run sinan-land-squash from the primary checkout; nothing was "
+                "changed or removed"
+            )
+        toplevel = Path(git_path_out(repo_dir, "rev-parse", "--show-toplevel")).resolve()
+
+        # 2. Branch, rebase-in-progress, and default-branch resolution.
+        branch = sinan_defs._to_fs_bytes(args.branch).decode("utf-8", "surrogateescape")
+        explicit_default = (
+            sinan_defs._to_fs_bytes(args.default_branch).decode("utf-8", "surrogateescape")
+            if args.default_branch is not None
+            else None
+        )
+        branch_ref = f"refs/heads/{branch}"
+        branch_sha = git_opt(toplevel, "rev-parse", "--verify", "--quiet", f"{branch_ref}^{{commit}}")
+        if not branch_sha:
+            raise Failure(f"no local branch named {branch}")
+        check_no_rebase_in_progress(common_dir, branch)
+
+        default, default_src = resolve_default_branch(toplevel, explicit_default)
+        default_ref = f"refs/heads/{default}"
+        if not sinan_defs.ref_exists(toplevel, default_ref):
+            raise Failure(
+                f"default branch {default!r} (from {default_src}) is not a local branch"
+            )
+        if branch == default:
+            raise Failure(f"{branch} is the default branch, not a loop branch")
+
+        # 3. Validate --worktree and branch holders before any mutation.
+        worktrees = parse_worktrees(toplevel)
+        by_path = {p: b for p, b in worktrees}
+        by_branch = {b: p for p, b in worktrees if b is not None}
+
+        holder = by_branch.get(branch)
+        if holder is not None and holder == toplevel:
+            raise Failure(
+                f"the primary checkout at {toplevel} holds {branch} — switch it "
+                f"to {default} first; nothing was changed or removed"
+            )
+
+        wt_registered = False
+        if wt_path is not None:
+            if wt_path == toplevel:
+                raise Failure(
+                    f"--worktree names the primary checkout at {toplevel} — pass "
+                    "the loop's worktree; nothing was changed or removed"
+                )
+            if wt_path in by_path:
+                held = by_path[wt_path]
+                if held != branch:
+                    raise Failure(
+                        f"the worktree at {wt_path} holds {held or 'a detached HEAD'}, "
+                        f"not {branch} — nothing was changed or removed"
+                    )
+                wt_registered = True
+                if wt_path.is_dir():
+                    check_clean_tree(wt_path, f"worktree {wt_path}", include_untracked=True)
+            elif holder is not None:
+                raise Failure(
+                    f"--worktree {wt_path} is not a registered worktree, but "
+                    f"{branch} is checked out at {holder} — pass that path; "
+                    "nothing was changed or removed"
+                )
+        elif holder is not None:
+            raise Failure(
+                f"{branch} is checked out in the worktree at {holder} — pass "
+                f"--worktree {holder}; nothing was changed or removed"
+            )
+
+        # 4. Fetch upstream BEFORE proving (never dead-end on stale local default).
+        upstream = git_opt(
+            toplevel, "rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{default}@{{upstream}}"
+        )
+        ff_needed = False
+        if upstream is None:
+            if git_opt(toplevel, "config", "--get", f"branch.{default}.merge"):
+                raise Failure(
+                    f"{default} configures an upstream merge ref that does not "
+                    "resolve to a remote-tracking branch — repair it first; "
+                    "nothing was changed or removed"
+                )
+            target_ref = default_ref
+            note(f"{default} has no upstream — proving against local {default}")
+        else:
+            remote = git_opt(toplevel, "config", "--get", f"branch.{default}.remote")
+            if not remote:
+                raise Failure(f"cannot determine remote for {default}")
+            fetch_proc = git_run(toplevel, "fetch", "--quiet", remote)
+            if fetch_proc.returncode != 0:
+                err = fetch_proc.stderr.decode("utf-8", "replace").strip()
+                raise Failure(
+                    f"git fetch {remote} failed — refusing to prove against a "
+                    f"stale {upstream}: {err}"
+                )
+            up_sha = git_opt(toplevel, "rev-parse", "--verify", "--quiet", f"{upstream}^{{commit}}")
+            if not up_sha:
+                raise Failure(f"upstream ref {upstream} does not resolve after fetch")
+            def_sha = git_out(toplevel, "rev-parse", default_ref)
+            if def_sha == up_sha:
+                target_ref = default_ref
+            elif is_ancestor(toplevel, default_ref, upstream):
+                target_ref = upstream
+                ff_needed = True
+            elif is_ancestor(toplevel, upstream, default_ref):
+                target_ref = default_ref
+            else:
+                raise Failure(
+                    f"{default} and {upstream} have diverged — resolve with the "
+                    "user; nothing was changed or removed"
+                )
+
+        # 5. Prove <branch> was squashed into <target_ref>.
+        proof, proved_sha = prove_squash(toplevel, branch, branch_sha, target_ref, args.squash_commit)
+        if proved_sha is not None:
+            raw_trailers = git_opt(
+                toplevel, "log", "-1", "--format=%(trailers:only,unfold)", proved_sha
+            ) or ""
+            present: set[str] = set()
+            for line in raw_trailers.splitlines():
+                key, sep, val = line.partition(":")
+                if sep and val.strip():
+                    present.add(key.strip())
+            missing_actor = [f for f in sinan_defs.actor_trailer_fields() if f not in present]
+            if missing_actor:
+                note(
+                    f"squash commit {proved_sha[:12]} is missing Sinan-* actor trailers "
+                    f"({', '.join(missing_actor)}) — render them with "
+                    "'.sinan/bin/sinan-report provenance --trailers-only' before squashing"
+                )
+
+        # 6. Clean-primary guard & fast-forward local default if upstream advanced.
+        if ff_needed:
+            check_clean_tree(toplevel, f"primary checkout {toplevel}", include_untracked=False)
+            orig_branch = git_opt(toplevel, "symbolic-ref", "--quiet", "--short", "HEAD")
+            orig_head = git_out(toplevel, "rev-parse", "HEAD")
+            switched = False
+            try:
+                if orig_branch != default:
+                    git_out(toplevel, "switch", "--quiet", default)
+                    switched = True
+                git_out(toplevel, "merge", "--ff-only", "--quiet", upstream)
+                new_def = git_out(toplevel, "rev-parse", default_ref)
+                up_sha = git_out(toplevel, "rev-parse", upstream)
+                if new_def != up_sha:
+                    raise Failure(
+                        f"fast-forward of {default} to {upstream} did not match "
+                        f"expected commit {up_sha[:12]}"
+                    )
+            except Failure:
+                if switched:
+                    if orig_branch:
+                        git_run(toplevel, "switch", "--quiet", orig_branch)
+                    else:
+                        git_run(toplevel, "switch", "--quiet", "--detach", orig_head)
+                raise
+
+        # 7. Worktree removal and branch deletion (only after proof + ff succeed).
+        if wt_registered and wt_path is not None:
+            git_out(toplevel, "worktree", "remove", str(wt_path))
+        elif wt_path is not None:
+            note(f"worktree {wt_path} is already removed")
+
+        current_branch_sha = git_opt(
+            toplevel, "rev-parse", "--verify", "--quiet", f"{branch_ref}^{{commit}}"
+        )
+        if current_branch_sha != branch_sha:
+            raise Failure(
+                f"{branch} moved during cleanup ({branch_sha[:12]} -> "
+                f"{(current_branch_sha or 'gone')[:12]}) — refusing to delete it"
+            )
+        git_out(toplevel, "branch", "--quiet", "-D", branch)
+
+        landed_sha = git_out(toplevel, "rev-parse", "--short", default_ref)
+        write_out(f"cleaned up squashed {branch} against {default} at {landed_sha} ({proof})\n")
+
+        # 8. Unconditional post-cleanup sinan-todo check on committed default.
+        sinan_todo = bin_dir / "sinan-todo"
+        if sinan_todo.is_file() and os.access(sinan_todo, os.X_OK):
+            try:
+                todo_proc = subprocess.run(
+                    [
+                        os.fsencode(sinan_todo),
+                        b"--repo",
+                        sinan_defs._to_fs_bytes(toplevel),
+                        b"check",
+                        sinan_defs._to_fs_bytes(default_ref),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+            except OSError as exc:
+                note(
+                    f"cleanup succeeded; sibling sinan-todo check could not be "
+                    f"executed ({exc}, ignored)"
+                )
+            else:
+                if todo_proc.returncode == 1:
+                    if todo_proc.stdout:
+                        sys.stderr.write(todo_proc.stdout)
+                    if todo_proc.stderr:
+                        sys.stderr.write(todo_proc.stderr)
+                    raise Failure(
+                        f"cleanup succeeded, but sinan-todo check refuses on {default} "
+                        f"as committed — reconcile the tracker in a checkout of "
+                        f"{default} before pushing (re-running sinan-land-squash "
+                        f"recovers nothing, {branch} is already deleted)"
+                    )
+                if todo_proc.returncode != 0:
+                    note(
+                        f"cleanup succeeded; sibling sinan-todo check exited "
+                        f"{todo_proc.returncode} (ignored)"
+                    )
+        return 0
+    except Failure as exc:
+        note(str(exc))
+        return 1
+    except Usage as exc:
+        note(str(exc))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

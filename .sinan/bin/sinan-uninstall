@@ -1,0 +1,1257 @@
+#!/usr/bin/env python3
+"""Remove Sinan's installed skills, agent definitions, and scripts from a host repo.
+
+Default mode removes only Sinan's shipped files across `.claude/`, `.agents/`,
+`.codex/`, `.sinan/bin/`, and `.sinan/version`, pruning Sinan-owned directories
+and empty managed roots once empty, while preserving host-owned state
+(`.sinan/bindings.md`, `.sinan/todo/`, `.sinan/runs/`) and every non-Sinan
+file in the repository.
+
+Usage:
+    .sinan/bin/sinan-uninstall [--repo PATH] [--dry-run] [--purge] [--force]
+
+Flags:
+    --repo PATH  Target Git working tree or directory inside it (default: cwd)
+    --dry-run    Print planned removals and directory prunes without deleting
+    --purge      Also remove all of `.sinan/` (host state and any other files)
+    --force      Delete planned targets even if modified, untracked, ignored,
+                 skip-worktree, or assume-unchanged (layout conflicts still refuse)
+
+Exit codes:
+    0  Uninstall (or dry-run) succeeded, or nothing was installed
+    1  Refused due to git-safety conflicts or layout conflict
+    2  Usage or environment error
+
+Standard library only; Python 3.11+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import os
+import subprocess
+import sys
+from collections import deque
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+MIN_PYTHON = (3, 11)
+if sys.version_info < MIN_PYTHON:
+    sys.stderr.buffer.write(b"sinan-uninstall: Python 3.11+ is required\n")
+    raise SystemExit(2)
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_MISSING_DEFS_MSG = (
+    b"sinan-uninstall: sinan_defs.py is missing beside this script "
+    b"(.sinan/bin/ must ship whole)\n"
+)
+if not (_SCRIPT_DIR / "sinan_defs.py").is_file():
+    sys.stderr.buffer.write(_MISSING_DEFS_MSG)
+    raise SystemExit(2)
+
+sys.path.insert(0, str(_SCRIPT_DIR))
+try:
+    _sinan_defs = importlib.import_module("sinan_defs")
+except ModuleNotFoundError as exc:
+    if exc.name == "sinan_defs":
+        sys.stderr.buffer.write(_MISSING_DEFS_MSG)
+        raise SystemExit(2) from None
+    raise
+
+_errno = importlib.import_module("errno")
+_stat = importlib.import_module("stat")
+
+SKILL_RUNTIME_ROOTS = (".claude/skills", ".agents/skills")
+VERSION_STAMP = ".sinan/version"
+
+# Kept in exact parity with `skills/`, `agents/`, `bin/`, and `install.sh`'s
+# `SCRIPTS` array by `tests/portability.sh`.
+SHIPPED_SKILL_FILES = (
+    "sinan-branch-review/SKILL.md",
+    "sinan-config/SKILL.md",
+    "sinan-lessons-recall/SKILL.md",
+    "sinan-lessons/SKILL.md",
+    "sinan-run-batch/SKILL.md",
+    "sinan-run-batch/handoff.md",
+    "sinan-run/SKILL.md",
+    "sinan-run/differential-harness.md",
+    "sinan-run/landing-squash.md",
+    "sinan-run/publication-pr.md",
+    "sinan-run/review-angles.md",
+    "sinan-run/run-report.md",
+    "sinan-run/runtime-boundaries.md",
+    "sinan-setup/SKILL.md",
+    "sinan-setup/models.md",
+    "sinan-todo-add/SKILL.md",
+    "sinan-todo-close/SKILL.md",
+    "sinan-todo-plan/SKILL.md",
+)
+
+SHIPPED_SCRIPTS = (
+    "sinan-agent-run",
+    "sinan-preflight",
+    "sinan-clone",
+    "sinan-todo",
+    "sinan-land",
+    "sinan-land-squash",
+    "sinan-report",
+    "sinan-config",
+    "sinan-verify",
+    "sinan-uninstall",
+    "sinan_defs.py",
+)
+
+# Self-deletion order on POSIX: unlink `sinan_defs.py`, `sinan-uninstall`, and
+# any symlinked `.sinan/bin` (during `--purge`) last so an unexpected failure
+# earlier leaves the uninstaller intact and reachable on disk.
+_SELF_LAST_PATHS = (".sinan/bin/sinan_defs.py", ".sinan/bin/sinan-uninstall")
+_SELF_BIN_LINK = ".sinan/bin"
+_STATUS_BATCH_SIZE = 200
+_GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+)
+_RESOLVE_ERRORS = (OSError, RuntimeError)
+_MISSING_MARKER_ERRORS = (FileNotFoundError, NotADirectoryError)
+
+
+class Failure(Exception):
+    """Uninstall refused (git-safety conflict or layout conflict): exit 1."""
+
+
+class Usage(Exception):
+    """CLI argument or environment error: exit 2."""
+
+
+def _container_specs() -> list[
+    tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+]:
+    """Return [(container_parts, owned_item_dirs, owned_rel_files), ...]."""
+    skill_dirs = tuple(sorted({rel.split("/", 1)[0] for rel in SHIPPED_SKILL_FILES}))
+    claude_agents = tuple(
+        f"{name}.md" for name in sorted(_sinan_defs.CLAUDE_ROLE_NAMES.values())
+    )
+    codex_agents = tuple(
+        f"{name}.toml" for name in sorted(_sinan_defs.CODEX_ROLE_NAMES.values())
+    )
+    agy_dirs = tuple(sorted(_sinan_defs.AGY_ROLE_NAMES.values()))
+    agy_files = tuple(f"{name}/agent.md" for name in agy_dirs)
+    version_parts = VERSION_STAMP.split("/")
+    specs: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = [
+        (tuple(root.split("/")), skill_dirs, SHIPPED_SKILL_FILES)
+        for root in SKILL_RUNTIME_ROOTS
+    ]
+    specs.extend(
+        [
+            ((".claude", "agents"), (), claude_agents),
+            ((".codex", "agents"), (), codex_agents),
+            ((".agents", "agents"), agy_dirs, agy_files),
+            ((".sinan", "bin"), (), SHIPPED_SCRIPTS),
+            (tuple(version_parts[:-1]), (), (version_parts[-1],)),
+        ]
+    )
+    return specs
+
+
+def shipped_paths() -> list[str]:
+    """Return every repo-relative path `install.sh` ships (with `.sinan/version`)."""
+    paths: list[str] = []
+    for container_parts, _, owned_rel_files in _container_specs():
+        prefix = "/".join(container_parts)
+        for rel in owned_rel_files:
+            paths.append(f"{prefix}/{rel}" if prefix else rel)
+    return sorted(paths)
+
+
+def write_out(text: str) -> None:
+    """Write UTF-8/surrogateescape bytes so ASCII stdio never fails on raw paths."""
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", "surrogateescape"))
+        buf.flush()
+    else:
+        sys.stdout.write(text)
+
+
+def write_err(text: str) -> None:
+    """Write UTF-8/surrogateescape bytes so ASCII stdio never fails on raw paths."""
+    buf = getattr(sys.stderr, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", "surrogateescape"))
+        buf.flush()
+    else:
+        sys.stderr.write(text)
+
+
+def _git_literal(
+    cwd: Path,
+    *args: str | bytes,
+    lc_all_c: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run git with `--literal-pathspecs` and repo/pathspec env vars cleared."""
+    run_env = os.environ.copy()
+    for var in _GIT_ENV_STRIP:
+        run_env.pop(var, None)
+    if lc_all_c:
+        run_env["LC_ALL"] = "C"
+    encoded = [arg if isinstance(arg, bytes) else os.fsencode(arg) for arg in args]
+    cmd = [b"git", b"--literal-pathspecs", *encoded]
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=os.fsencode(cwd),
+            capture_output=True,
+            env=run_env,
+            check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+
+
+def resolve_repo_root(repo_arg: Path) -> Path:
+    """Resolve `repo_arg` to the Git working-tree root, refusing non-/bare repos."""
+    if not repo_arg.is_dir():
+        raise Usage(f"target is not a directory: {repo_arg}")
+    inside = _git_literal(repo_arg, "rev-parse", "--is-inside-work-tree")
+    if inside.returncode != 0 or inside.stdout.strip() != b"true":
+        raise Usage(f"target is not a git working tree: {repo_arg}")
+    top = _git_literal(repo_arg, "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        err = _sinan_defs.git_error(top.stderr.decode("utf-8", "replace"))
+        raise Usage(f"could not determine repository root: {err}")
+    raw_top = top.stdout.rstrip(b"\r\n")
+    if not raw_top:
+        raise Usage(f"could not determine repository root for: {repo_arg}")
+    return Path(os.fsdecode(raw_top))
+
+
+def load_worktrees(repo: Path) -> list[tuple[Path, str | None, bool]]:
+    """Parse `git worktree list --porcelain` into `(path, branch, prunable)` tuples.
+
+    Decodes paths with `os.fsdecode` so non-UTF-8 locales (`LC_ALL=C PYTHONUTF8=0`)
+    handle non-ASCII worktree paths without encoding errors.
+    """
+    proc = _git_literal(repo, "worktree", "list", "--porcelain")
+    if proc.returncode != 0:
+        err = _sinan_defs.git_error(proc.stderr.decode("utf-8", "replace"))
+        raise Usage(f"git worktree list --porcelain failed: {err}")
+    items: list[tuple[Path, str | None, bool]] = []
+    cur_path: Path | None = None
+    cur_branch: str | None = None
+    cur_prunable = False
+    for raw_line in proc.stdout.split(b"\n"):
+        line = raw_line.rstrip(b"\r")
+        if line.startswith(b"worktree "):
+            if cur_path is not None:
+                items.append((cur_path, cur_branch, cur_prunable))
+            raw_wt = os.fsdecode(line[len(b"worktree ") :])
+            wt_p = Path(raw_wt)
+            if not wt_p.is_absolute():
+                wt_p = repo / wt_p
+            try:
+                cur_path = wt_p.resolve()
+            except _RESOLVE_ERRORS:
+                cur_path = wt_p
+            cur_branch = None
+            cur_prunable = False
+        elif line.startswith(b"branch refs/heads/"):
+            cur_branch = os.fsdecode(line[len(b"branch refs/heads/") :])
+        elif line == b"prunable" or line.startswith(b"prunable "):
+            cur_prunable = True
+    if cur_path is not None:
+        items.append((cur_path, cur_branch, cur_prunable))
+    return items
+
+
+def load_gitlinks(repo: Path) -> set[str]:
+    """Return every gitlink (mode 160000) path in `repo`'s index (present or absent)."""
+    proc = _git_literal(repo, "ls-files", "-s", "-z")
+    if proc.returncode != 0:
+        err = _sinan_defs.git_error(proc.stderr.decode("utf-8", "replace"))
+        raise Usage(f"git ls-files failed: {err}")
+    links: set[str] = set()
+    for rec in proc.stdout.split(b"\x00"):
+        if not rec.startswith(b"160000 "):
+            continue
+        _, sep, path_bytes = rec.partition(b"\t")
+        if sep:
+            links.add(os.fsdecode(path_bytes))
+    return links
+
+
+def _check_git_marker(dir_path: Path) -> str | None:
+    """Return a conflict reason if `dir_path` holds a `.git` entry or is unreadable."""
+    try:
+        os.lstat(dir_path / ".git")
+    except _MISSING_MARKER_ERRORS:
+        return None
+    except OSError as exc:
+        return exc.strerror or str(exc)
+    return "path is a nested git repository or worktree"
+
+
+def _validate_physical_prefixes(
+    repo_phys: Path,
+    rel_dir: str,
+    gitlinks: set[str],
+    nested_worktrees: set[str],
+    layout_conflicts: dict[str, str],
+) -> bool:
+    """Validate every prefix of `rel_dir` against gitlinks, worktrees, and `.git`."""
+    if not rel_dir:
+        return True
+    parts = rel_dir.split("/")
+    for i in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:i])
+        if prefix in gitlinks:
+            layout_conflicts.setdefault(
+                prefix, "path is inside a git submodule/gitlink"
+            )
+            return False
+        if prefix in nested_worktrees:
+            layout_conflicts.setdefault(prefix, "path is a linked git worktree")
+            return False
+        marker_err = _check_git_marker(repo_phys / prefix)
+        if marker_err is not None:
+            layout_conflicts.setdefault(prefix, marker_err)
+            return False
+    return True
+
+
+def _is_in_sinan(rel: str) -> bool:
+    """Return True if `rel` is `.sinan` or lies inside `.sinan/`."""
+    return rel == ".sinan" or rel.startswith(".sinan/")
+
+
+def _trace_symlink_chain(repo_phys: Path, link_rel: str) -> tuple[list[str], bool]:
+    """Return `(symlinks, traverses_sinan)` while resolving `link_rel`.
+
+    `symlinks` lists every in-repo symlink path traversed in resolution order.
+    `traverses_sinan` is True if any in-repo path visited after entering the
+    first symlink is `.sinan` or lies inside `.sinan/`.
+    """
+    pending: deque[str] = deque(link_rel.split("/"))
+    cur = repo_phys
+    symlinks: list[str] = []
+    seen_links: set[str] = set()
+    traverses_sinan = False
+    hops = 0
+    while pending:
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            break
+        rel_nxt = (
+            nxt.relative_to(repo_phys).as_posix()
+            if nxt.is_relative_to(repo_phys)
+            else None
+        )
+        if symlinks and rel_nxt and _is_in_sinan(rel_nxt):
+            traverses_sinan = True
+        if _stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > 64:
+                break
+            if rel_nxt and rel_nxt not in seen_links:
+                seen_links.add(rel_nxt)
+                symlinks.append(rel_nxt)
+            try:
+                raw_target = os.readlink(nxt)
+            except OSError:
+                break
+            if os.path.isabs(raw_target):
+                target_path = Path(raw_target)
+                cur = Path(target_path.anchor)
+                target_parts = target_path.parts[1:]
+            else:
+                target_parts = Path(raw_target).parts
+            for tp in reversed(target_parts):
+                pending.appendleft(tp)
+        else:
+            cur = nxt
+    return symlinks, traverses_sinan
+
+
+def _resolve_dir_step(
+    repo_phys: Path,
+    parent_rel: str,
+    component: str,
+    *,
+    allow_repo_root: bool,
+    gitlinks: set[str],
+    nested_worktrees: set[str],
+    layout_conflicts: dict[str, str],
+) -> tuple[str | None, list[str], bool]:
+    """Resolve one container directory component, following in-repo symlinks only.
+
+    Returns `(resolved_rel, traversed_symlinks, traverses_sinan)` where
+    `resolved_rel == ""` denotes `repo_phys` itself (permitted only when
+    `allow_repo_root` is True), `traversed_symlinks` lists every in-repo
+    symlink followed when `rel` is a symlink (empty for a real directory),
+    `traverses_sinan` reports whether any path visited after entering the
+    first symlink lies in `.sinan/`, or `(None, [], False)` when absent,
+    non-directory, or stopped on a layout conflict.
+    """
+    rel = f"{parent_rel}/{component}" if parent_rel else component
+    if rel in gitlinks:
+        layout_conflicts.setdefault(rel, "path is inside a git submodule/gitlink")
+        return None, [], False
+    if rel in nested_worktrees:
+        layout_conflicts.setdefault(rel, "path is a linked git worktree")
+        return None, [], False
+
+    full = repo_phys / rel
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return None, [], False
+    except OSError as exc:
+        layout_conflicts.setdefault(rel, exc.strerror or str(exc))
+        return None, [], False
+
+    if _stat.S_ISLNK(st.st_mode):
+        try:
+            resolved = full.resolve(strict=True)
+        except FileNotFoundError:
+            return None, [], False
+        except RuntimeError:
+            layout_conflicts.setdefault(rel, "contains a symlink cycle")
+            return None, [], False
+        except OSError as exc:
+            if exc.errno == _errno.ELOOP:
+                layout_conflicts.setdefault(rel, "contains a symlink cycle")
+            else:
+                layout_conflicts.setdefault(rel, exc.strerror or str(exc))
+            return None, [], False
+
+        git_dir_phys = repo_phys / ".git"
+        if resolved == git_dir_phys or resolved.is_relative_to(git_dir_phys):
+            layout_conflicts.setdefault(rel, "symlink resolves inside .git/")
+            return None, [], False
+        if not resolved.is_relative_to(repo_phys):
+            layout_conflicts.setdefault(rel, "symlink resolves outside the repository")
+            return None, [], False
+        if not resolved.is_dir():
+            return None, [], False
+        if resolved == repo_phys:
+            if not allow_repo_root:
+                layout_conflicts.setdefault(
+                    rel, "symlink resolves to the repository root"
+                )
+                return None, [], False
+            symlinks, traverses_sinan = _trace_symlink_chain(repo_phys, rel)
+            return "", symlinks, traverses_sinan
+
+        target_rel = resolved.relative_to(repo_phys).as_posix()
+        if not _validate_physical_prefixes(
+            repo_phys, target_rel, gitlinks, nested_worktrees, layout_conflicts
+        ):
+            return None, [], False
+        symlinks, traverses_sinan = _trace_symlink_chain(repo_phys, rel)
+        return target_rel, symlinks, traverses_sinan
+
+    if not _stat.S_ISDIR(st.st_mode):
+        return None, [], False
+
+    marker_err = _check_git_marker(full)
+    if marker_err is not None:
+        layout_conflicts.setdefault(rel, marker_err)
+        return None, [], False
+    return rel, [], False
+
+
+def locate_owned_leaf(
+    repo_phys: Path,
+    container_rel: str,
+    owned_parts: tuple[str, ...],
+    gitlinks: set[str],
+    nested_worktrees: set[str],
+    layout_conflicts: dict[str, str],
+) -> str | None:
+    """Locate a Sinan-owned leaf under a resolved container, refusing symlinks."""
+    cur_rel = container_rel
+    for part in owned_parts[:-1]:
+        rel_dir = f"{cur_rel}/{part}" if cur_rel else part
+        if rel_dir in gitlinks:
+            layout_conflicts.setdefault(
+                rel_dir, "path is inside a git submodule/gitlink"
+            )
+            return None
+        if rel_dir in nested_worktrees:
+            layout_conflicts.setdefault(rel_dir, "path is a linked git worktree")
+            return None
+        full_dir = repo_phys / rel_dir
+        try:
+            st = os.lstat(full_dir)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            layout_conflicts.setdefault(rel_dir, exc.strerror or str(exc))
+            return None
+        if _stat.S_ISLNK(st.st_mode):
+            layout_conflicts.setdefault(
+                rel_dir, "refusing to follow symlink at sinan-owned directory"
+            )
+            return None
+        if not _stat.S_ISDIR(st.st_mode):
+            layout_conflicts.setdefault(rel_dir, "expected a directory")
+            return None
+        marker_err = _check_git_marker(full_dir)
+        if marker_err is not None:
+            layout_conflicts.setdefault(rel_dir, marker_err)
+            return None
+        cur_rel = rel_dir
+
+    leaf = owned_parts[-1]
+    rel_leaf = f"{cur_rel}/{leaf}" if cur_rel else leaf
+    if rel_leaf in gitlinks:
+        layout_conflicts.setdefault(rel_leaf, "path is a git submodule/gitlink")
+        return None
+    if rel_leaf in nested_worktrees:
+        layout_conflicts.setdefault(rel_leaf, "path is a linked git worktree")
+        return None
+    full_leaf = repo_phys / rel_leaf
+    try:
+        st = os.lstat(full_leaf)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        layout_conflicts.setdefault(rel_leaf, exc.strerror or str(exc))
+        return None
+    if _stat.S_ISLNK(st.st_mode):
+        layout_conflicts.setdefault(
+            rel_leaf, "refusing to remove symlink at shipped file path"
+        )
+        return None
+    if _stat.S_ISDIR(st.st_mode):
+        layout_conflicts.setdefault(rel_leaf, "expected a file, found a directory")
+        return None
+    return rel_leaf
+
+
+def plan_shipped_removals(
+    repo_phys: Path,
+    gitlinks: set[str],
+    nested_worktrees: set[str],
+    planned_set: set[str],
+    prune_candidates: set[str],
+    symlink_chains: list[tuple[tuple[str, ...], str, bool]],
+    layout_conflicts: dict[str, str],
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Plan removals and prune candidates across all shipped Sinan containers.
+
+    Returns `(resolved_defs_path, resolved_self_path, self_symlinks)` for
+    self-deletion ordering.
+    """
+    resolved_defs_path: str | None = None
+    resolved_self_path: str | None = None
+    self_symlinks: list[str] = []
+    has_sinan_artifacts = False
+    deferred_flat_ancestors: list[str] = []
+
+    for container_parts, owned_item_dirs, owned_rel_files in _container_specs():
+        cur_rel: str | None = ""
+        real_container_ancestors: list[str] = []
+        for idx, part in enumerate(container_parts):
+            allow_repo_root = not (idx == 0 and part == ".sinan")
+            cur_rel, step_symlinks, step_traverses_sinan = _resolve_dir_step(
+                repo_phys,
+                cur_rel,
+                part,
+                allow_repo_root=allow_repo_root,
+                gitlinks=gitlinks,
+                nested_worktrees=nested_worktrees,
+                layout_conflicts=layout_conflicts,
+            )
+            if cur_rel is None:
+                break
+            if step_symlinks:
+                symlink_chains.append(
+                    (tuple(step_symlinks), cur_rel, step_traverses_sinan)
+                )
+                if container_parts == (".sinan", "bin"):
+                    for slink in step_symlinks:
+                        if slink.startswith(".sinan/") and slink not in self_symlinks:
+                            self_symlinks.append(slink)
+            elif cur_rel:
+                real_container_ancestors.append(cur_rel)
+        if cur_rel is None:
+            continue
+
+        found_sinan_content = False
+        for item_dir in owned_item_dirs:
+            cand_dir = f"{cur_rel}/{item_dir}" if cur_rel else item_dir
+            cand_full = repo_phys / cand_dir
+            try:
+                item_st = os.lstat(cand_full)
+            except OSError:
+                continue
+            if _stat.S_ISDIR(item_st.st_mode):
+                prune_candidates.add(cand_dir)
+                try:
+                    is_empty = not os.listdir(cand_full)
+                except OSError as exc:
+                    layout_conflicts.setdefault(cand_dir, exc.strerror or str(exc))
+                    continue
+                if is_empty:
+                    found_sinan_content = True
+
+        for owned_rel in owned_rel_files:
+            owned_parts = tuple(owned_rel.split("/"))
+            located = locate_owned_leaf(
+                repo_phys,
+                cur_rel,
+                owned_parts,
+                gitlinks,
+                nested_worktrees,
+                layout_conflicts,
+            )
+            if located is not None:
+                planned_set.add(located)
+                found_sinan_content = True
+                if container_parts == (".sinan", "bin"):
+                    if owned_rel == "sinan_defs.py":
+                        resolved_defs_path = located
+                    elif owned_rel == "sinan-uninstall":
+                        resolved_self_path = located
+
+        if found_sinan_content:
+            has_sinan_artifacts = True
+            prune_candidates.update(real_container_ancestors)
+        elif container_parts in ((".claude", "agents"), (".codex", "agents")):
+            deferred_flat_ancestors.extend(real_container_ancestors)
+
+    if has_sinan_artifacts:
+        prune_candidates.update(deferred_flat_ancestors)
+
+    return resolved_defs_path, resolved_self_path, tuple(self_symlinks)
+
+
+def plan_purge_sinan(
+    repo_phys: Path,
+    gitlinks: set[str],
+    nested_worktrees: set[str],
+    planned_set: set[str],
+    prune_candidates: set[str],
+    layout_conflicts: dict[str, str],
+) -> None:
+    """Add all files, symlinks, and directories under `.sinan/` to the purge plan."""
+    if ".sinan" in gitlinks:
+        layout_conflicts.setdefault(".sinan", "path is a git submodule/gitlink")
+        return
+    if ".sinan" in nested_worktrees:
+        layout_conflicts.setdefault(".sinan", "path is a linked git worktree")
+        return
+    sinan_dir = repo_phys / ".sinan"
+    try:
+        st = os.lstat(sinan_dir)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        layout_conflicts.setdefault(".sinan", exc.strerror or str(exc))
+        return
+    if _stat.S_ISLNK(st.st_mode):
+        layout_conflicts.setdefault(
+            ".sinan", "refusing to --purge through symlinked .sinan"
+        )
+        return
+    if not _stat.S_ISDIR(st.st_mode):
+        layout_conflicts.setdefault(".sinan", "expected a directory")
+        return
+    marker_err = _check_git_marker(sinan_dir)
+    if marker_err is not None:
+        layout_conflicts.setdefault(".sinan", marker_err)
+        return
+
+    def _on_walk_error(exc: OSError) -> None:
+        raw_path = exc.filename or str(sinan_dir)
+        try:
+            rel_err = Path(raw_path).relative_to(repo_phys).as_posix()
+        except ValueError:
+            rel_err = str(raw_path)
+        layout_conflicts.setdefault(rel_err, exc.strerror or str(exc))
+
+    for dirpath_str, dirnames, filenames in os.walk(
+        sinan_dir,
+        topdown=True,
+        onerror=_on_walk_error,
+        followlinks=False,
+    ):
+        dirpath = Path(dirpath_str)
+        rel_dir = dirpath.relative_to(repo_phys).as_posix()
+        prune_candidates.add(rel_dir)
+        dirnames.sort()
+        filenames.sort()
+
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname == ".git":
+                layout_conflicts.setdefault(
+                    rel_dir, "path is a nested git repository or worktree"
+                )
+                continue
+            child_rel = f"{rel_dir}/{dname}"
+            if child_rel in gitlinks:
+                layout_conflicts.setdefault(
+                    child_rel, "path is a git submodule/gitlink"
+                )
+                continue
+            if child_rel in nested_worktrees:
+                layout_conflicts.setdefault(child_rel, "path is a linked git worktree")
+                continue
+            child_full = dirpath / dname
+            try:
+                child_st = os.lstat(child_full)
+            except OSError as exc:
+                layout_conflicts.setdefault(child_rel, exc.strerror or str(exc))
+                continue
+            if _stat.S_ISLNK(child_st.st_mode):
+                # Never descend into a symlinked directory; unlink the symlink itself.
+                planned_set.add(child_rel)
+                continue
+            child_marker_err = _check_git_marker(child_full)
+            if child_marker_err is not None:
+                layout_conflicts.setdefault(child_rel, child_marker_err)
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if fname == ".git":
+                layout_conflicts.setdefault(
+                    rel_dir, "path is a nested git repository or worktree"
+                )
+                continue
+            child_rel = f"{rel_dir}/{fname}"
+            if child_rel in gitlinks:
+                layout_conflicts.setdefault(
+                    child_rel, "path is a git submodule/gitlink"
+                )
+                continue
+            planned_set.add(child_rel)
+
+
+def order_files_for_deletion(
+    paths: set[str],
+    *,
+    self_defs_path: str | None = None,
+    self_script_path: str | None = None,
+    self_symlinks: tuple[str, ...] = (),
+) -> list[str]:
+    """Order planned removals so self-files and `.sinan/` self-symlinks go last."""
+    tail_candidates: list[str] = []
+    for candidate in (
+        self_defs_path,
+        _SELF_LAST_PATHS[0],
+        self_script_path,
+        _SELF_LAST_PATHS[1],
+        *self_symlinks,
+        _SELF_BIN_LINK,
+    ):
+        if candidate and candidate in paths and candidate not in tail_candidates:
+            tail_candidates.append(candidate)
+    tail_set = set(tail_candidates)
+    regular = sorted(p for p in paths if p not in tail_set)
+    return [*regular, *tail_candidates]
+
+
+def _classify_index_tag(tag: bytes) -> tuple[bool, bool]:
+    """Return `(is_skip_worktree, is_assume_unchanged)` for a `git ls-files -v` tag."""
+    if tag == b"S":
+        return True, False
+    if tag == b"s":
+        return True, True
+    if b"a" <= tag <= b"z":
+        return False, True
+    return False, False
+
+
+def check_git_safety(
+    repo_phys: Path,
+    planned_files: list[str],
+) -> list[tuple[str, str]]:
+    """Return [(path, reason), ...] for any planned file git does not hold cleanly."""
+    if not planned_files:
+        return []
+    planned_set = set(planned_files)
+    conflicts: dict[str, str] = {}
+
+    for start in range(0, len(planned_files), _STATUS_BATCH_SIZE):
+        batch = planned_files[start : start + _STATUS_BATCH_SIZE]
+        proc = _git_literal(
+            repo_phys,
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored",
+            "-uall",
+            "--",
+            *batch,
+            lc_all_c=True,
+        )
+        if proc.returncode != 0:
+            err = _sinan_defs.git_error(proc.stderr.decode("utf-8", "replace"))
+            raise Usage(f"git status failed: {err}")
+        stderr_text = proc.stderr.decode("utf-8", "surrogateescape")
+        for line in stderr_text.split("\n"):
+            stripped = line.rstrip("\r")
+            if stripped and _sinan_defs.is_unreadable_status_line(stripped):
+                raise Failure(
+                    f"git status could not inspect working tree ({stripped}); "
+                    "refusing to delete files"
+                )
+
+        parts = proc.stdout.split(b"\x00")
+        idx = 0
+        while idx < len(parts):
+            rec = parts[idx]
+            idx += 1
+            if not rec or len(rec) < 4:
+                continue
+            xy = rec[:2]
+            raw_path = rec[3:]
+            if xy[0:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"):
+                # Rename/copy records are followed by the original path; consume it.
+                idx += 1
+            path = os.fsdecode(raw_path)
+            if xy == b"??":
+                why = "untracked"
+            elif xy == b"!!":
+                why = "ignored"
+            else:
+                why = "modified"
+
+            if path in planned_set:
+                _record_conflict(conflicts, path, why)
+            elif path.endswith("/"):
+                for target in planned_files:
+                    if target.startswith(path):
+                        _record_conflict(conflicts, target, why)
+
+        ls_proc = _git_literal(
+            repo_phys,
+            "ls-files",
+            "-v",
+            "-z",
+            "--",
+            *batch,
+            lc_all_c=True,
+        )
+        if ls_proc.returncode != 0:
+            err = _sinan_defs.git_error(ls_proc.stderr.decode("utf-8", "replace"))
+            raise Usage(f"git ls-files failed: {err}")
+        tracked_exact: set[str] = set()
+        for rec in ls_proc.stdout.split(b"\x00"):
+            if len(rec) < 3 or rec[1:2] != b" ":
+                continue
+            tag = rec[0:1]
+            path = os.fsdecode(rec[2:])
+            if path not in planned_set:
+                continue
+            tracked_exact.add(path)
+            is_skip, is_assume = _classify_index_tag(tag)
+            if is_skip and is_assume:
+                _record_conflict(conflicts, path, "skip-worktree, assume-unchanged")
+            elif is_skip:
+                _record_conflict(conflicts, path, "skip-worktree")
+            elif is_assume:
+                _record_conflict(conflicts, path, "assume-unchanged")
+        for path in batch:
+            if path not in tracked_exact and path not in conflicts:
+                _record_conflict(conflicts, path, "untracked")
+
+    return sorted(conflicts.items())
+
+
+def find_hidden_index_flags(
+    repo_phys: Path,
+    planned_files: list[str],
+) -> tuple[bool, bool]:
+    """Return `(has_skip_worktree, has_assume_unchanged)` for `planned_files`."""
+    has_skip = False
+    has_assume = False
+    if not planned_files:
+        return has_skip, has_assume
+    planned_set = set(planned_files)
+    for start in range(0, len(planned_files), _STATUS_BATCH_SIZE):
+        batch = planned_files[start : start + _STATUS_BATCH_SIZE]
+        ls_proc = _git_literal(
+            repo_phys,
+            "ls-files",
+            "-v",
+            "-z",
+            "--",
+            *batch,
+            lc_all_c=True,
+        )
+        if ls_proc.returncode != 0:
+            err = _sinan_defs.git_error(ls_proc.stderr.decode("utf-8", "replace"))
+            raise Usage(f"git ls-files failed: {err}")
+        for rec in ls_proc.stdout.split(b"\x00"):
+            if len(rec) < 3 or rec[1:2] != b" ":
+                continue
+            tag = rec[0:1]
+            path = os.fsdecode(rec[2:])
+            if path not in planned_set:
+                continue
+            is_skip, is_assume = _classify_index_tag(tag)
+            has_skip = has_skip or is_skip
+            has_assume = has_assume or is_assume
+    return has_skip, has_assume
+
+
+def _index_flag_clear_commands(has_skip: bool, has_assume: bool) -> str:
+    """Format executable `git update-index` clear command(s) for active index bits."""
+    cmds: list[str] = []
+    if has_skip:
+        cmds.append("`git update-index --no-skip-worktree -- <path>`")
+    if has_assume:
+        cmds.append("`git update-index --no-assume-unchanged -- <path>`")
+    return " and ".join(cmds)
+
+
+def _record_conflict(conflicts: dict[str, str], path: str, why: str) -> None:
+    """Keep the most specific conflict reason when git reports two entries."""
+    if path not in conflicts or (conflicts[path] == "modified" and why != "modified"):
+        conflicts[path] = why
+
+
+def compute_prune_dirs(
+    repo_phys: Path,
+    planned_files: list[str],
+    prune_candidates: set[str],
+    layout_conflicts: dict[str, str],
+) -> list[str]:
+    """Return candidate directories that become empty after planned removals."""
+    ordered = sorted(
+        (d for d in prune_candidates if d),
+        key=lambda d: (-d.count("/"), d),
+    )
+    removed_entries: set[str] = set(planned_files)
+    prune_dirs: list[str] = []
+
+    for rel_dir in ordered:
+        full_dir = repo_phys / rel_dir
+        try:
+            st = os.lstat(full_dir)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            layout_conflicts.setdefault(rel_dir, exc.strerror or str(exc))
+            continue
+        if not _stat.S_ISDIR(st.st_mode):
+            continue
+        try:
+            entries = os.listdir(full_dir)
+        except OSError as exc:
+            layout_conflicts.setdefault(rel_dir, exc.strerror or str(exc))
+            continue
+        if all(f"{rel_dir}/{name}" in removed_entries for name in entries):
+            prune_dirs.append(rel_dir)
+            removed_entries.add(rel_dir)
+
+    return prune_dirs
+
+
+def warn_linked_worktrees(
+    worktrees: list[tuple[Path, str | None, bool]],
+    repo_phys: Path,
+) -> None:
+    """Warn on stderr if the repository has other registered linked worktrees."""
+    if len(worktrees) <= 1:
+        return
+    others = [
+        (wt_path, branch, prunable)
+        for wt_path, branch, prunable in worktrees
+        if wt_path != repo_phys
+    ]
+    if not others:
+        others = worktrees[1:]
+    write_err(
+        "sinan-uninstall: warning: registered linked worktree(s) exist; removing "
+        "sinan in this checkout does not update other worktrees:\n"
+    )
+    for wt_path, branch, prunable in others:
+        branch_part = f" ({branch})" if branch else ""
+        prunable_part = " (prunable)" if prunable else ""
+        write_err(f"  {wt_path}{branch_part}{prunable_part}\n")
+
+
+def run_uninstall(
+    repo_arg: Path,
+    *,
+    dry_run: bool,
+    purge: bool,
+    force: bool,
+) -> int:
+    repo = resolve_repo_root(repo_arg)
+    repo_phys = repo.resolve()
+    worktrees = load_worktrees(repo_phys)
+    gitlinks = load_gitlinks(repo_phys)
+
+    nested_worktrees: set[str] = set()
+    for wt_path, _, _ in worktrees:
+        if wt_path != repo_phys and wt_path.is_relative_to(repo_phys):
+            nested_worktrees.add(wt_path.relative_to(repo_phys).as_posix())
+
+    warn_linked_worktrees(worktrees, repo_phys)
+
+    layout_conflicts: dict[str, str] = {}
+    planned_set: set[str] = set()
+    prune_candidates: set[str] = set()
+    symlink_chains: list[tuple[tuple[str, ...], str, bool]] = []
+
+    resolved_defs_path, resolved_self_path, self_symlinks = plan_shipped_removals(
+        repo_phys,
+        gitlinks,
+        nested_worktrees,
+        planned_set,
+        prune_candidates,
+        symlink_chains,
+        layout_conflicts,
+    )
+
+    if purge:
+        plan_purge_sinan(
+            repo_phys,
+            gitlinks,
+            nested_worktrees,
+            planned_set,
+            prune_candidates,
+            layout_conflicts,
+        )
+
+    sinan_dependent_links: set[str] = set()
+    protected_dirs: set[str] = set()
+    for chain_links, target_rel, traverses_sinan in symlink_chains:
+        first_link = chain_links[0]
+        if first_link in planned_set:
+            continue
+        if target_rel:
+            parts = target_rel.split("/")
+            for i in range(1, len(parts) + 1):
+                protected_dirs.add("/".join(parts[:i]))
+        if not _is_in_sinan(first_link) and (
+            traverses_sinan
+            or _is_in_sinan(target_rel)
+            or any(_is_in_sinan(slink) for slink in chain_links)
+        ):
+            sinan_dependent_links.add(first_link)
+            protected_dirs.add(".sinan")
+            if purge:
+                layout_conflicts.setdefault(
+                    first_link,
+                    "refusing to --purge .sinan/ because preserved runtime "
+                    "symlink depends on .sinan/",
+                )
+    prune_candidates.difference_update(protected_dirs)
+
+    planned_files = order_files_for_deletion(
+        planned_set,
+        self_defs_path=resolved_defs_path,
+        self_script_path=resolved_self_path,
+        self_symlinks=self_symlinks,
+    )
+    prune_dirs = compute_prune_dirs(
+        repo_phys, planned_files, prune_candidates, layout_conflicts
+    )
+
+    if layout_conflicts:
+        write_err(
+            "sinan-uninstall: cannot safely uninstall through this repository layout:\n"
+        )
+        for path, reason in sorted(layout_conflicts.items()):
+            shown = _sinan_defs.render_index_path(path)
+            write_err(f"  {shown:<48} ({reason})\n")
+        write_err("Nothing was deleted.\n")
+        return 1
+
+    if not planned_files and not prune_dirs:
+        write_out("sinan-uninstall: nothing to remove\n")
+        return 0
+
+    forced_skip = False
+    forced_assume = False
+    if not force:
+        conflicts = check_git_safety(repo_phys, planned_files)
+        if conflicts:
+            write_err(
+                "sinan-uninstall: refusing to delete files with content "
+                "git does not hold:\n"
+            )
+            for path, why in conflicts:
+                shown = _sinan_defs.render_index_path(path)
+                write_err(f"  {shown:<48} ({why})\n")
+            has_skip = any("skip-worktree" in why for _, why in conflicts)
+            has_assume = any("assume-unchanged" in why for _, why in conflicts)
+            if has_skip or has_assume:
+                cmds = _index_flag_clear_commands(has_skip, has_assume)
+                write_err(
+                    "Note: skip-worktree/assume-unchanged index flags hide local "
+                    f"state from `git status`; clear them with {cmds}.\n"
+                )
+            write_err(
+                "Commit, stash, or pass --force to delete them anyway.\n"
+                "Nothing was deleted.\n"
+            )
+            return 1
+    elif not dry_run:
+        forced_skip, forced_assume = find_hidden_index_flags(repo_phys, planned_files)
+
+    if dry_run:
+        for rel in planned_files:
+            write_out(f"would remove {rel}\n")
+        for rel_dir in prune_dirs:
+            write_out(f"would prune {rel_dir}/\n")
+        write_out(
+            f"dry-run: would remove {len(planned_files)} file(s) and "
+            f"prune {len(prune_dirs)} directory(ies) (nothing was deleted)\n"
+        )
+        sinan_path = repo_phys / ".sinan"
+        if not purge and ".sinan" not in prune_dirs:
+            if sinan_path.is_symlink():
+                write_out(
+                    "note: .sinan is a symlink and is preserved "
+                    "(not purged automatically)\n"
+                )
+            elif sinan_dependent_links:
+                links_desc = ", ".join(
+                    _sinan_defs.render_index_path(p)
+                    for p in sorted(sinan_dependent_links)
+                )
+                write_out(
+                    "note: preserving .sinan/ because runtime symlink(s) "
+                    f"depend on it ({links_desc}; not purged automatically)\n"
+                )
+            elif sinan_path.exists():
+                write_out(
+                    "note: preserving host state under .sinan/ "
+                    "(pass --purge to also remove .sinan/)\n"
+                )
+        return 0
+
+    removed_files = 0
+    for rel in planned_files:
+        target = repo_phys / rel
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise Usage(f"failed to remove {rel}: {exc.strerror or exc}") from exc
+        removed_files += 1
+
+    pruned_dirs = 0
+    for rel_dir in prune_dirs:
+        target_dir = repo_phys / rel_dir
+        try:
+            os.rmdir(target_dir)
+        except OSError as exc:
+            if exc.errno in (
+                _errno.ENOENT,
+                _errno.ENOTEMPTY,
+                _errno.EEXIST,
+                _errno.EBUSY,
+                _errno.EINVAL,
+            ):
+                continue
+            raise Usage(
+                f"failed to prune directory {rel_dir}: {exc.strerror or exc}"
+            ) from exc
+        pruned_dirs += 1
+
+    write_out(
+        f"removed {removed_files} file(s) and pruned "
+        f"{pruned_dirs} empty directory(ies)\n"
+    )
+    if forced_skip or forced_assume:
+        cmds = _index_flag_clear_commands(forced_skip, forced_assume)
+        write_out(
+            "Note: deleted file(s) had skip-worktree/assume-unchanged index flags "
+            f"set; clear them with {cmds} before "
+            "`git add`/`git commit` will record their deletion.\n"
+        )
+    if not purge and (repo_phys / ".sinan").exists():
+        write_out(
+            "preserved host state under .sinan/ "
+            "(remove .sinan/ manually if no longer needed)\n"
+        )
+    write_out("Next: review with `git status` and commit the removal.\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sinan-uninstall",
+        description=(
+            "Remove Sinan's installed skills, agent definitions, and scripts "
+            "from a Git repository."
+        ),
+    )
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=Path("."),
+        help="target Git working tree or directory inside it (default: cwd)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show planned removals and pruned directories without deleting anything",
+    )
+    parser.add_argument(
+        "--purge",
+        action="store_true",
+        help=(
+            "also remove all of .sinan/ (bindings, todo, runs, and any other "
+            "host files)"
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "delete planned targets even if modified, untracked, ignored, "
+            "skip-worktree, or assume-unchanged"
+        ),
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return run_uninstall(
+            args.repo,
+            dry_run=args.dry_run,
+            purge=args.purge,
+            force=args.force,
+        )
+    except Failure as exc:
+        write_err(f"sinan-uninstall: {exc}\n")
+        return 1
+    except Usage as exc:
+        write_err(f"sinan-uninstall: {exc}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

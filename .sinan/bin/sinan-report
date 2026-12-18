@@ -1,0 +1,1125 @@
+#!/usr/bin/env python3
+"""Deterministic facts for a sinan-run report: round metrics, trailer
+validation and roll-up, and the final mechanical checks.
+
+Everything here is a fact a command can settle — git output, the trailer
+vocabulary in sinan_defs, the presence of a file in a commit. This script
+never decides a finding's target, route, reach, actionability, or the meaning
+of a claim; those are the orchestrator's judgement and stay in the skill's
+`run-report.md`. The `round` operation counts finding tags the orchestrator
+has already assigned and validates their spelling — it never assigns one.
+
+    sinan-report round      --repo R --from A --to B --default-branch D
+                           [--base M] [--report P] [--entry-files F ...] [--previous-files F ...]
+                           [--tag T ...]
+    sinan-report provenance --repo R --range A..B --default-branch D
+                           [--expect-file F]
+    sinan-report check      --repo R --branch B --report P --tree T
+    sinan-report hygiene    --repo R --file P
+
+Each subcommand prints its findings and exits 0 when they hold, 1 when the
+repository answers with something the report must not paste, and 2 on a usage
+or environment error. Python is standard library only (AGENTS.md, "Scripts
+under bin/").
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import NamedTuple
+
+# The sibling module is imported from this script's own directory, and the
+# import must not litter the host's .sinan/bin/ with a __pycache__ the
+# installed tree does not track — the run's own final check reads that tree's
+# cleanliness.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import sinan_defs  # noqa: E402  (a sibling module under bin/, the one non-stdlib import)
+
+# The values a finding's tags may carry. The two shares this script reports are
+# fractions of the counted tags equal to DEFENSIVE and to CONTRACT_CASE — each
+# numerator is arithmetic once the orchestrator has tagged; which tag a finding
+# deserves is not this script's question. `reach:` is distance from the
+# acceptance contract and is counted exactly like `target:`, in its own
+# denominator: a round may tag every finding for reach and none for target.
+TARGETS = ("deliverable", "defense-of-deliverable")
+DEFENSIVE = "defense-of-deliverable"
+ROUTES = ("fix-here", "tracker-candidate")
+REACHES = ("contract-case", "adjacent", "peripheral")
+CONTRACT_CASE = "contract-case"
+
+
+class Failure(Exception):
+    """A fact the report must not paste: exit 1, named."""
+
+
+class Usage(Exception):
+    """A caller or environment error: exit 2, named."""
+
+
+_READ_ERRORS = (OSError, UnicodeError)
+
+
+def git(repo: Path, *args: str) -> str:
+    """git in `repo`, refusing anything but a clean exit.
+
+    Named with -C rather than a chdir: this script runs from the orchestrator's
+    own cwd, which is not reliably the repository under measurement.
+    """
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+    if done.returncode != 0:
+        raise Failure(
+            f"git {' '.join(args)} failed ({done.returncode}): {done.stderr.strip()}"
+        )
+    return done.stdout
+
+
+def git_bytes(repo: Path, *args: str) -> bytes:
+    """git in `repo`, returning raw stdout bytes and refusing non-zero exit."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True, check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+    if done.returncode != 0:
+        err = done.stderr.decode("utf-8", errors="replace").strip()
+        raise Failure(f"git {' '.join(args)} failed ({done.returncode}): {err}")
+    return done.stdout
+
+
+def is_ancestor(repo: Path, anc: str, desc: str) -> bool:
+    """Whether commit `anc` is an ancestor of `desc` in `repo`."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", anc, desc],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+    if done.returncode == 0:
+        return True
+    if done.returncode == 1:
+        return False
+    raise Failure(
+        f"git merge-base --is-ancestor {anc} {desc} failed ({done.returncode}): "
+        f"{done.stderr.strip()}"
+    )
+
+
+def require_repo(value: str) -> Path:
+    repo = Path(value)
+    if not repo.is_dir():
+        raise Usage(f"--repo is not a directory: {value}")
+    try:
+        subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--git-dir"],
+            capture_output=True, check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise Usage(f"--repo is not a git repository: {value}") from exc
+    return repo
+
+
+# --- round -------------------------------------------------------------------
+# Two instruments read from git and two counted from tags the orchestrator has
+# already assigned. Both git instruments are scoped by `--not <default-branch>`
+# to the round's OWN commits: a plain range comparison scores everything a
+# mid-run sync imported as work this round did.
+
+
+def require_commit(repo: Path, ref: str) -> str:
+    """Resolve `ref` to a commit SHA in `repo`, or fail closed."""
+    if not ref or ref.startswith("-"):
+        raise Failure(f"{ref} does not name a commit in {repo}")
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+    sha = done.stdout.strip()
+    if done.returncode != 0 or not sha:
+        raise Failure(f"{ref} does not name a commit in {repo}")
+    return sha
+
+
+def _can_encode(ch: str, encoding: str) -> bool:
+    try:
+        ch.encode(encoding)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def render_path_bytes(raw: bytes, encoding: str | None = None) -> str:
+    """Render a raw git path safely onto one printable line in `encoding`.
+
+    Escapes backslashes, CR/LF/TAB, control characters, non-UTF-8 bytes (via
+    surrogateescape), and non-ASCII characters unencodable by stdout so output
+    never crashes under ASCII locales, collapses distinct paths, or spoofs
+    widening lines.
+    """
+    out_encoding = encoding or sys.stdout.encoding or "ascii"
+    decoded = raw.decode("utf-8", errors="surrogateescape")
+    parts: list[str] = []
+    for ch in decoded:
+        code = ord(ch)
+        if ch == "\\":
+            parts.append("\\\\")
+        elif ch == "\n":
+            parts.append("\\n")
+        elif ch == "\r":
+            parts.append("\\r")
+        elif ch == "\t":
+            parts.append("\\t")
+        elif 0xDC80 <= code <= 0xDCFF:
+            parts.append(f"\\x{code - 0xDC00:02x}")
+        elif code < 0x20 or code == 0x7F:
+            parts.append(f"\\x{code:02x}")
+        elif 0x80 <= code <= 0x9F:
+            parts.append(f"\\u{code:04x}")
+        elif ch in ("\u2028", "\u2029"):
+            parts.append(f"\\u{code:04x}")
+        elif _can_encode(ch, out_encoding):
+            parts.append(ch)
+        elif code <= 0xFFFF:
+            parts.append(f"\\u{code:04x}")
+        else:
+            parts.append(f"\\U{code:08x}")
+    return "".join(parts)
+
+
+def render_text_bytes(raw: bytes, encoding: str | None = None) -> str:
+    """Render a raw single-line git text record safely in `encoding`.
+
+    Preserves printable ASCII verbatim (including backslashes) while escaping
+    control characters, Unicode line separators, non-UTF-8 bytes, and characters
+    unencodable in stdout so ASCII locales never raise UnicodeError.
+    """
+    out_encoding = encoding or sys.stdout.encoding or "ascii"
+    decoded = raw.decode("utf-8", errors="surrogateescape")
+    parts: list[str] = []
+    for ch in decoded:
+        code = ord(ch)
+        if ch == "\n":
+            parts.append("\\n")
+        elif ch == "\r":
+            parts.append("\\r")
+        elif ch == "\t":
+            parts.append("\\t")
+        elif 0xDC80 <= code <= 0xDCFF:
+            parts.append(f"\\x{code - 0xDC00:02x}")
+        elif code < 0x20 or code == 0x7F:
+            parts.append(f"\\x{code:02x}")
+        elif 0x80 <= code <= 0x9F:
+            parts.append(f"\\u{code:04x}")
+        elif ch in ("\u2028", "\u2029"):
+            parts.append(f"\\u{code:04x}")
+        elif _can_encode(ch, out_encoding):
+            parts.append(ch)
+        elif code <= 0xFFFF:
+            parts.append(f"\\u{code:04x}")
+        else:
+            parts.append(f"\\U{code:08x}")
+    return "".join(parts)
+
+
+def _parse_numstat_z(
+    out: bytes,
+) -> tuple[int, int, list[tuple[str, tuple[int, int, bool]]]]:
+    """Parse raw NUL-terminated `--numstat -z` output (including renames/copies).
+
+    Returns `(total_ins, total_del, per_file)` where `per_file` is a list of
+    `(rendered_path, (ins, del, is_binary))` sorted by descending `ins + del`
+    then rendered path.
+    """
+    total_ins = total_del = 0
+    raw: dict[tuple[bytes, ...], tuple[int, int, bool]] = {}
+    tokens = out.split(b"\x00")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if not entry:
+            continue
+        parts = entry.split(b"\t", 2)
+        if len(parts) < 3:
+            continue
+        added_b, removed_b, path_b = parts[0].lstrip(b"\n"), parts[1], parts[2]
+        if not path_b:
+            # Git `-z` rename/copy record: `<ins>\t<del>\t\0<old>\0<new>\0`.
+            if i + 1 >= len(tokens):
+                break
+            old_b, new_b = tokens[i], tokens[i + 1]
+            i += 2
+            if not old_b and not new_b:
+                continue
+            key: tuple[bytes, ...] = (old_b, new_b)
+        else:
+            key = (path_b,)
+        # A binary file's numstat columns are "-", which is not a count and is
+        # not summed into a line delta.
+        is_binary = added_b == b"-" or removed_b == b"-"
+        ins = int(added_b) if added_b.isdigit() else 0
+        dels = int(removed_b) if removed_b.isdigit() else 0
+        prev_ins, prev_del, prev_bin = raw.get(key, (0, 0, False))
+        raw[key] = (prev_ins + ins, prev_del + dels, prev_bin or is_binary)
+        total_ins += ins
+        total_del += dels
+    rendered: list[tuple[str, tuple[bytes, ...], tuple[int, int, bool]]] = []
+    for key, stats in raw.items():
+        if len(key) == 2:
+            display = f"{render_path_bytes(key[0])} => {render_path_bytes(key[1])}"
+        else:
+            display = render_path_bytes(key[0])
+        rendered.append((display, key, stats))
+    rendered.sort(key=lambda item: (-(item[2][0] + item[2][1]), item[0], item[1]))
+    per_file = [(display, stats) for display, _, stats in rendered]
+    return total_ins, total_del, per_file
+
+
+def numstat_by_file(
+    repo: Path, since: str, until: str, default_branch: str, *paths: str
+) -> tuple[int, int, list[tuple[str, tuple[int, int, bool]]]]:
+    """Insertions, deletions, and per-file breakdown over the round's own non-merge commits."""
+    out = git_bytes(
+        repo, "log", "--no-merges", "--numstat", "-z", "--full-history", "--no-show-signature", "--format=",
+        f"{since}..{until}", "--not", default_branch, "--", *paths,
+    )
+    return _parse_numstat_z(out)
+
+
+def numstat_totals(repo: Path, since: str, until: str, default_branch: str) -> tuple[int, int]:
+    """Insertions and deletions over the round's own non-merge commits."""
+    insertions, deletions, _ = numstat_by_file(repo, since, until, default_branch)
+    return insertions, deletions
+
+
+def effective_cumulative_base(
+    repo: Path, base: str, until: str, default_branch: str
+) -> str:
+    """Resolve the cumulative diff baseline, excluding synced default-branch imports.
+
+    Refuses any `base` that is not an ancestor of `until`. Queries all best
+    common ancestors (`git merge-base --all <default_branch> <until>`), forms
+    the candidate set `{base} | set(sync_bases)`, and filters to the maximal
+    incomparable commits (dropping any commit that is an ancestor of another
+    distinct candidate):
+    - 1 maximal commit: return it (advances a stale pre-sync `--base` past
+      merged default-branch commits, or keeps a stacked branch's `--base`);
+    - 2 maximal incomparable commits: combine them via
+      `git merge-tree --write-tree --no-messages` (failing closed with exit 1
+      on conflict);
+    - >2 maximal incomparable commits: fail closed with exit 1 rather than
+      silently inflating cumulative growth.
+    """
+    if not is_ancestor(repo, base, until):
+        raise Failure(
+            f"--base ({base[:9]}) is not an ancestor of --to ({until[:9]})"
+        )
+    try:
+        mb = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--all", default_branch, until],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+    if mb.returncode == 1:
+        return base
+    if mb.returncode != 0:
+        raise Failure(
+            f"git merge-base --all {default_branch} {until} failed ({mb.returncode}): "
+            f"{mb.stderr.strip()}"
+        )
+    sync_bases = [line.strip() for line in mb.stdout.splitlines() if line.strip()]
+    if not sync_bases:
+        return base
+    candidates = list(dict.fromkeys([base, *sync_bases]))
+    maximal = [
+        sha
+        for sha in candidates
+        if not any(other != sha and is_ancestor(repo, sha, other) for other in candidates)
+    ]
+    if len(maximal) == 1:
+        return maximal[0]
+    if len(maximal) > 2:
+        listed = ", ".join(c[:9] for c in maximal)
+        raise Failure(
+            f"ambiguous cumulative baseline: {len(maximal)} incomparable base commits ({listed})"
+        )
+    c1, c2 = maximal
+    try:
+        mt = subprocess.run(
+            ["git", "-C", str(repo), "merge-tree", "--write-tree", "--no-messages",
+             c1, c2],
+            capture_output=True, check=False,
+        )
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+    if mt.returncode != 0:
+        raise Failure(
+            f"cannot compute clean cumulative baseline from divergent commits "
+            f"({c1[:9]} and {c2[:9]})"
+        )
+    lines = mt.stdout.splitlines()
+    first_line = lines[0].strip() if lines else b""
+    try:
+        tree = first_line.decode("ascii")
+    except UnicodeDecodeError:
+        tree = ""
+    if not tree:
+        raise Failure(
+            f"cannot compute clean cumulative baseline from divergent commits "
+            f"({c1[:9]} and {c2[:9]})"
+        )
+    return tree
+
+
+def cumulative_numstat(
+    repo: Path, base: str, until: str, default_branch: str, *paths: str
+) -> tuple[int, int, list[tuple[str, tuple[int, int, bool]]]]:
+    """True net cumulative diff and per-file breakdown from effective base to `until`."""
+    eff_base = effective_cumulative_base(repo, base, until, default_branch)
+    out = git_bytes(
+        repo, "diff", "--numstat", "-z", eff_base, until, "--", *paths,
+    )
+    return _parse_numstat_z(out)
+
+
+def format_per_file_line(path: str, ins: int, dels: int, is_binary: bool) -> str:
+    """Format one host-agnostic per-file numstat line without colliding with widening paths."""
+    if is_binary and ins == 0 and dels == 0:
+        return f"  binary  {path}"
+    return f"  +{ins}/-{dels}  {path}"
+
+
+def touched_paths(
+    repo: Path, since: str, until: str, default_branch: str, *paths: str
+) -> list[bytes]:
+    out = git_bytes(
+        repo, "log", "--no-merges", "--name-only", "-z", "--full-history", "--no-show-signature", "--format=",
+        f"{since}..{until}", "--not", default_branch, "--", *paths,
+    )
+    seen: dict[bytes, None] = {}
+    for raw in out.split(b"\x00"):
+        if raw:
+            seen.setdefault(raw, None)
+    return sorted(seen)
+
+
+def commit_list(repo: Path, since: str, until: str, default_branch: str) -> list[str]:
+    out = git_bytes(
+        repo, "log", "--no-merges", "--no-show-signature", "-z", "--format=%h %s",
+        f"{since}..{until}", "--not", default_branch,
+    )
+    return [
+        render_text_bytes(raw)
+        for raw in out.split(b"\x00")
+        if raw.strip()
+    ]
+
+
+def _known_path_bytes(path: str) -> bytes | None:
+    """Convert a CLI known-path argument to raw bytes within the supported locale bound.
+
+    Uses `os.fsencode` while preserving significant leading/trailing whitespace
+    and ignoring empty strings. Exact raw-byte matching of `--entry-files` /
+    `--previous-files` holds under UTF-8, `C`/`POSIX` ASCII
+    (`LC_ALL=C PYTHONUTF8=0 PYTHONCOERCECLOCALE=0`), and single-byte legacy
+    locales whose libc `mbrtowc` and Python `os.fsencode` codecs agree (such as
+    `ISO-8859-1`).
+
+    Locales whose libc `mbrtowc` and Python filesystem codec disagree (such as
+    glibc `MACINTOSH` vs Python `mac_roman` on `0xc6`/`0xf0`) or non-injective /
+    unencodable legacy multibyte locales (such as `zh_TW.BIG5` or `ja_JP.eucjp`
+    with `PYTHONUTF8=0`) stay non-crashing (exit 0 via the `UnicodeEncodeError`
+    guard) but outside exact argv byte-matching fidelity: CPython's startup
+    `Py_DecodeLocale` can alias distinct byte sequences onto one code point or
+    decode bytes into code points the filesystem codec refuses to re-encode.
+    `UnicodeEncodeError` is caught here so unencodable entries are ignored
+    without crashing or fabricating bytes.
+    """
+    if not path:
+        return None
+    try:
+        return os.fsencode(path)
+    except UnicodeEncodeError:
+        return None
+
+
+def covers(known: set[bytes], path: bytes) -> bool:
+    """Whether a known-file item accounts for `path`.
+
+    An item ending in `/` names a directory and covers everything under it:
+    a tracker entry that lists `docs/lessons/` has said where its files go,
+    and reporting each one as widening would be reporting the entry back to
+    itself. Anything else is an exact path.
+    """
+    if path in known:
+        return True
+    return any(item.endswith(b"/") and path.startswith(item) for item in known)
+
+
+class TagCounts(NamedTuple):
+    """The two counted shares, each with its own denominator, plus refusals."""
+
+    targets: int
+    defensive: int
+    reaches: int
+    contract_case: int
+    rejected: list[str]
+
+
+def count_tags(tags: list[str]) -> TagCounts:
+    """Count `target:`/`route:`/`reach:` tag strings the orchestrator assigned.
+
+    A tag outside the vocabulary is reported rather than silently bucketed:
+    a misspelling that fell into "not defensive" or "not contract-case" would
+    move a share without anything saying so.
+    """
+    targets = defensive = reaches = contract_case = 0
+    rejected: list[str] = []
+    for raw in tags:
+        tag = raw.strip()
+        key, sep, value = tag.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if not sep:
+            rejected.append(f"{raw!r} is not a `key: value` tag")
+            continue
+        if key == "route":
+            if value not in ROUTES:
+                rejected.append(f"{raw!r} is not one of {'/'.join(ROUTES)}")
+            continue
+        if key == "reach":
+            if value not in REACHES:
+                rejected.append(f"{raw!r} is not one of {'/'.join(REACHES)}")
+                continue
+            reaches += 1
+            if value == CONTRACT_CASE:
+                contract_case += 1
+            continue
+        if key != "target":
+            rejected.append(f"{raw!r} names none of target:, route: or reach:")
+            continue
+        if value not in TARGETS:
+            rejected.append(f"{raw!r} is not one of {'/'.join(TARGETS)}")
+            continue
+        targets += 1
+        if value == DEFENSIVE:
+            defensive += 1
+    return TagCounts(targets, defensive, reaches, contract_case, rejected)
+
+
+def share(numerator: int, denominator: int, key: str) -> str:
+    """`n/d (p%)`, or the denominator's own reason for being zero."""
+    if denominator:
+        return f"{numerator}/{denominator} ({100 * numerator // denominator}%)"
+    return f"{numerator}/0 (no {key}: tags counted)"
+
+
+def cmd_round(args: argparse.Namespace) -> int:
+    repo = require_repo(args.repo)
+    require_commit(repo, args.since)
+    until_sha = require_commit(repo, args.until)
+    default_sha = require_commit(repo, args.default_branch)
+    base_sha = require_commit(repo, args.base) if args.base is not None else None
+
+    # Keep commit membership intact. Exclude only this run's bookkeeping
+    # before Git detects renames, so moves across the boundary still count.
+    # Both log queries need --full-history because even an exclusion-only
+    # pathspec lets Git prune a merge parent that introduced the same edit.
+    paths_filter = []
+    if args.report is not None:
+        if not args.report.endswith(".md") or any(
+            part in ("", ".", "..") for part in args.report.split("/")
+        ):
+            raise Usage("--report must be a repository-relative Markdown file path")
+        paths_filter.append(f":(top,exclude,literal){args.report}")
+    commits = commit_list(repo, args.since, args.until, args.default_branch)
+    insertions, deletions, per_file = numstat_by_file(
+        repo, args.since, args.until, args.default_branch, *paths_filter
+    )
+    cum_result = (
+        cumulative_numstat(repo, base_sha, until_sha, default_sha, *paths_filter)
+        if base_sha is not None
+        else None
+    )
+    paths = touched_paths(repo, args.since, args.until, args.default_branch, *paths_filter)
+    known = {
+        raw
+        for p in [*args.entry_files, *args.previous_files]
+        if (raw := _known_path_bytes(p)) is not None
+    }
+    widened = [p for p in paths if not covers(known, p)]
+
+    print(f"commits          {len(commits)}")
+    for line in commits:
+        print(f"  {line}")
+    print(f"net diff delta   +{insertions}/-{deletions} ({insertions + deletions} lines)")
+    for path, (f_ins, f_del, f_bin) in per_file:
+        print(format_per_file_line(path, f_ins, f_del, f_bin))
+    if cum_result is not None:
+        cum_ins, cum_del, cum_per_file = cum_result
+        print(f"cumulative delta +{cum_ins}/-{cum_del} ({cum_ins + cum_del} lines)")
+        for path, (f_ins, f_del, f_bin) in cum_per_file:
+            print(format_per_file_line(path, f_ins, f_del, f_bin))
+    print(f"files touched    {len(paths)}")
+    print(f"file-set widening {len(widened)}")
+    for path in widened:
+        print(f"  {render_path_bytes(path)}")
+
+    if args.tag:
+        counts = count_tags(args.tag)
+        print(f"defensive share  {share(counts.defensive, counts.targets, 'target')}")
+        print(f"contract-case share  "
+              f"{share(counts.contract_case, counts.reaches, 'reach')}")
+        for problem in counts.rejected:
+            print(f"  unrecognised tag: {problem}")
+        if counts.rejected:
+            raise Failure(
+                f"{len(counts.rejected)} tag(s) are outside the finding vocabulary")
+    else:
+        print("defensive share  not counted (no --tag given)")
+        print("contract-case share  not counted (no --tag given)")
+    return 0
+
+
+# --- provenance --------------------------------------------------------------
+
+
+def trailers_of(repo: Path, commit_range: str) -> list[tuple[str, str, dict[str, list[str]]]]:
+    """(sha, subject, trailers_by_key) per non-merge commit in the range."""
+    record = "\x1e"
+    field = "\x1f"
+    out = git(
+        repo, "log", "--no-merges", "--reverse", "--no-show-signature",
+        f"--format=%H{field}%s{field}%(trailers:only,unfold){record}", commit_range,
+    )
+    commits: list[tuple[str, str, dict[str, list[str]]]] = []
+    for chunk in out.split(record):
+        chunk = chunk.strip("\n")
+        if not chunk.strip():
+            continue
+        sha, _, rest = chunk.partition(field)
+        subject, _, block = rest.partition(field)
+        trailers: dict[str, list[str]] = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                trailers.setdefault(key.strip(), []).append(value.strip())
+        commits.append((sha.strip(), subject.strip(), trailers))
+    return commits
+
+
+def imported_shas(repo: Path, commit_range: str, default_branch: str) -> set[str]:
+    """The range's commits that are also reachable from the default branch.
+
+    Those are the ones a mid-run sync imported: the default branch's own
+    history, which the loop never authored and was never the loop's to stamp.
+    Every other commit in the range is the branch's own work and must carry
+    the block.
+    """
+    # `--not <branch>`, never `--not ^<branch>`: the caret is what --not
+    # already supplies, and a second one flips the exclusion back into an
+    # inclusion — which would make every commit look branch-own.
+    out = git(
+        repo, "log", "--no-merges", "--no-show-signature", "--format=%H",
+        commit_range, "--not", default_branch,
+    )
+    branch_own = {line.strip() for line in out.splitlines() if line.strip()}
+    everything = {sha for sha, _, _ in trailers_of(repo, commit_range)}
+    return everything - branch_own
+
+
+def cmd_provenance(args: argparse.Namespace) -> int:
+    repo = require_repo(args.repo)
+    if ".." not in args.range:
+        raise Usage(f"--range must be a git range such as A..B, not {args.range!r}")
+    if not git(repo, "rev-parse", "--verify", "--quiet",
+               f"{args.default_branch}^{{commit}}").strip():
+        raise Failure(f"{args.default_branch} does not name a commit in {repo}")
+    commits = trailers_of(repo, args.range)
+    if not commits:
+        raise Failure(f"{args.range} contains no non-merge commits in {repo}")
+    imported = imported_shas(repo, args.range, args.default_branch)
+
+    expected = sinan_defs.trailer_fields()
+    problems: list[str] = []
+    notes: list[str] = []
+    # An iteration is identified by its Sinan-Iteration trailer, never by the
+    # commit count: several commits legitimately share one. The orchestrator's
+    # own report and docs commits are kept apart from these: they are the
+    # loop's, and validated as fully as any other, but they are not build
+    # iterations and never counted as one.
+    iterations: dict[str, list[tuple[str, str, dict[str, str]]]] = {}
+    orchestrator_commits: list[tuple[str, str, dict[str, str]]] = []
+    branch_commits: list[tuple[str, str, dict[str, str]]] = []
+    for sha, subject, trailers in commits:
+        # A commit already reachable from default_branch came in through a
+        # mid-run sync — whether untrailered, carrying another run's loop
+        # trailers, or carrying a squash commit's 11 actor trailers. Never
+        # validate it as this branch's commit or leak its models into this
+        # branch's provenance output.
+        if sha in imported:
+            notes.append(
+                f"{sha[:9]} {subject}: {args.default_branch} carries it — "
+                "a sync import, not an iteration commit"
+            )
+            continue
+        missing = [name for name in expected if name not in trailers]
+        if missing:
+            if len(missing) == len(expected):
+                problems.append(
+                    f"{sha[:9]} {subject}: no Sinan-* trailers at all, and it is not "
+                    f"reachable from {args.default_branch} — this is the branch's own commit"
+                )
+            else:
+                problems.append(f"{sha[:9]} {subject}: missing {', '.join(missing)}")
+            continue
+        duplicates = [name for name in expected if len(trailers[name]) > 1]
+        if duplicates:
+            for name in duplicates:
+                vals = ", ".join(repr(v) for v in trailers[name])
+                problems.append(f"{sha[:9]} {subject}: duplicate {name} trailer ({vals})")
+            continue
+        single = {name: trailers[name][0] for name in expected}
+        role = single["Sinan-Role"]
+        if role not in sinan_defs.SINAN_ROLES:
+            problems.append(
+                f"{sha[:9]} {subject}: Sinan-Role {role!r} is not one of "
+                f"{'/'.join(sinan_defs.SINAN_ROLES)}"
+            )
+        iteration = single["Sinan-Iteration"]
+        numerator, slash, denominator = iteration.partition("/")
+        if not (slash and numerator.isdigit() and denominator.isdigit()):
+            problems.append(f"{sha[:9]} {subject}: Sinan-Iteration {iteration!r} is not <i>/<N>")
+        elif int(numerator) > int(denominator):
+            # `4/3` is the spelling a raise must never produce: a raise grows
+            # the denominator, so the numerator can never outrun it.
+            problems.append(
+                f"{sha[:9]} {subject}: Sinan-Iteration {iteration!r} numbers an iteration "
+                "past its own N — a raise grows the denominator"
+            )
+        for actor in sinan_defs.TRAILER_LAUNCHED:
+            launch = single[f"Sinan-{actor}-Launch"]
+            if launch not in sinan_defs.TRAILER_LAUNCHES:
+                problems.append(
+                    f"{sha[:9]} {subject}: Sinan-{actor}-Launch {launch!r} is not "
+                    f"{'/'.join(sinan_defs.TRAILER_LAUNCHES)}"
+                )
+        for name in expected:
+            if not single[name]:
+                problems.append(f"{sha[:9]} {subject}: {name} is empty")
+        branch_commits.append((sha, subject, single))
+        if role == sinan_defs.ORCHESTRATOR_ROLE:
+            orchestrator_commits.append((sha, subject, single))
+        else:
+            iterations.setdefault(iteration, []).append((sha, subject, single))
+
+    if args.expect_file:
+        emitted = read_expected_block(Path(args.expect_file))
+        for sha, subject, trailers in branch_commits:
+            for name, value in emitted.items():
+                carried = trailers.get(name)
+                if carried is not None and carried != value:
+                    problems.append(
+                        f"{sha[:9]} {subject}: {name} is {carried!r}, "
+                        f"not the {value!r} preflight printed"
+                    )
+
+    if args.trailers_only:
+        if problems:
+            print(f"{len(problems)} provenance problem(s):", file=sys.stderr)
+            for problem in problems:
+                print(f"  {problem}", file=sys.stderr)
+            raise Failure("the branch's trailers are not the block preflight printed")
+        if not branch_commits:
+            raise Failure(
+                f"{args.range} contains no Sinan-* stamped branch commits — "
+                "cannot emit actor trailers"
+            )
+        actor_fields = sinan_defs.actor_trailer_fields()
+        seen_per_field: dict[str, list[str]] = {name: [] for name in actor_fields}
+        for _, _, trailers in branch_commits:
+            for name in actor_fields:
+                value = trailers[name]
+                if value not in seen_per_field[name]:
+                    seen_per_field[name].append(value)
+        for name in actor_fields:
+            for value in seen_per_field[name]:
+                print(f"{name}: {value}")
+        return 0
+
+    # The roll-up: one line per iteration naming each role's runtime, model and
+    # effort. A final reviewer whose zero-findings pass produced no commit has
+    # no iteration here — the skill says to add that line by hand.
+    print("## Provenance roll-up")
+    print()
+    for iteration, group in iterations.items():
+        _, _, trailers = group[0]
+        print(f"- **Iteration {iteration}**")
+        for actor in sinan_defs.TRAILER_ACTORS:
+            launch = trailers.get(f"Sinan-{actor}-Launch")
+            suffix = f" · {launch}" if launch else ""
+            print(
+                f"  - {actor}: {trailers[f'Sinan-{actor}-Runtime']} · "
+                f"{trailers[f'Sinan-{actor}-Model']} · {trailers[f'Sinan-{actor}-Effort']}{suffix}"
+            )
+        for sha, subject, commit_trailers in group:
+            print(f"  - `{sha[:9]}` {subject} ({commit_trailers['Sinan-Role']})")
+    if orchestrator_commits:
+        # Reported apart from the iterations: these are the orchestrator's own
+        # report and docs commits, validated as fully as any other and counted
+        # as none of the build rounds.
+        print("- **Orchestrator commits** (not build iterations)")
+        for sha, subject, _ in orchestrator_commits:
+            print(f"  - `{sha[:9]}` {subject}")
+    print()
+
+    for note in notes:
+        print(f"note: {note}")
+    if problems:
+        print(f"{len(problems)} provenance problem(s):", file=sys.stderr)
+        for problem in problems:
+            print(f"  {problem}", file=sys.stderr)
+        raise Failure("the branch's trailers are not the block preflight printed")
+    stamped = sum(len(group) for group in iterations.values())
+    print(f"ok: {stamped} commit(s) in {len(iterations)} build iteration(s) and "
+          f"{len(orchestrator_commits)} orchestrator commit(s) carry every "
+          f"{len(expected)}-field trailer block")
+    return 0
+
+
+def read_expected_block(path: Path) -> dict[str, str]:
+    """The `Sinan-*` lines of the block preflight printed, minus the two
+    per-commit fields the skill fills in.
+
+    Two different values for one field are two blocks, not one: a binding
+    changed mid-run and the report records both, which `run-report.md`
+    sanctions. Nothing in the file says which commits belong to which block,
+    so the ambiguity is refused by name — taking whichever came last would
+    report every commit of the other epoch as a mismatch.
+
+    A file carrying only some of those fields is refused the same way, and for
+    the same reason: the caller hand-builds this file per epoch, so a dropped
+    line or a mistyped field name is the expected mistake. Comparing whatever
+    happens to be there and then printing the whole-block `ok` would report
+    success for every field it never compared.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Usage(f"cannot read --expect-file {path}: {exc}") from exc
+    # per-commit, and the skeleton carries placeholders for both
+    per_commit = ("Sinan-Iteration", "Sinan-Role")
+    expected = sinan_defs.actor_trailer_fields()
+    seen: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if not sep or not key.startswith("Sinan-"):
+            continue
+        if key in per_commit:
+            continue
+        values = seen.setdefault(key, [])
+        if value not in values:
+            values.append(value)
+    if not seen:
+        raise Usage(f"--expect-file {path} carries no Sinan-* actor trailers")
+    incomplete = [name for name in expected if name not in seen]
+    unknown = sorted(key for key in seen if key not in expected)
+    if incomplete or unknown:
+        detail = []
+        if incomplete:
+            detail.append(f"missing {', '.join(incomplete)}")
+        if unknown:
+            detail.append(f"{', '.join(unknown)} is not a Sinan-* trailer name")
+        raise Usage(
+            f"--expect-file {path} is not a whole actor block: {'; '.join(detail)}. "
+            f"It must carry all {len(expected)} actor fields preflight printed "
+            "(run-report.md, 'a binding that changed mid-run')"
+        )
+    ambiguous = {key: values for key, values in seen.items() if len(values) > 1}
+    if ambiguous:
+        detail = "; ".join(
+            f"{key} is {' and '.join(repr(v) for v in values)}"
+            for key, values in sorted(ambiguous.items())
+        )
+        raise Usage(
+            f"--expect-file {path} carries more than one block: {detail}. "
+            "Scope --range and --expect-file to one binding epoch each "
+            "(run-report.md, 'a binding that changed mid-run')"
+        )
+    return {key: values[0] for key, values in seen.items()}
+
+
+# --- check -------------------------------------------------------------------
+
+
+def status_is_in_progress(text: str) -> bool:
+    """Whether the report header's `**Status:**` still reads `in progress`."""
+    return sinan_defs.status_is_in_progress(text)
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """The final mechanical checks, in either of the two states a run ends in.
+
+    `--branch` and `--tree` name where the report lives *now*, so one interface
+    covers both. Before landing that is the loop's branch and its worktree.
+    After `sinan-land` — which deletes both — it is the default branch and the
+    primary checkout the landing ran from. The operation asserts nothing about
+    the loop branch or worktree still existing, because after a landing they
+    correctly do not; `run-report.md` names which pair to pass in each state.
+    """
+    repo = require_repo(args.repo)
+    problems: list[str] = []
+
+    tip = git(repo, "rev-parse", "--verify", "--quiet", f"{args.branch}^{{commit}}").strip()
+    if not tip:
+        raise Failure(f"{args.branch} does not name a commit in {repo}")
+
+    report = args.report
+    # The report's path is the one sinan-preflight named, relative to the
+    # repository root — the same string the tip must carry. Before landing it
+    # is read from the loop's worktree; after, from the checkout that landed.
+    tree = Path(args.tree)
+    on_disk = tree / report
+    if on_disk.is_file():
+        print(f"ok   the expected report file exists: {on_disk}")
+    else:
+        problems.append(f"the expected report file does not exist: {on_disk}")
+
+    listed = git(repo, "ls-tree", "--full-tree", "--name-only", tip, "--", report).strip()
+    if listed:
+        print(f"ok   the tip of {args.branch} contains {report} in a commit ({tip[:9]})")
+    else:
+        problems.append(f"{args.branch}'s tip {tip[:9]} does not contain {report}")
+
+    committed_bytes: bytes | None = None
+    if listed:
+        committed_bytes = git_bytes(repo, "show", f"{tip}:{report}")
+        committed = committed_bytes.decode("utf-8", "replace")
+        if status_is_in_progress(committed):
+            problems.append(
+                f"{report} at {tip[:9]} still has Status 'in progress' — "
+                "finalize and commit the report before ending or landing"
+            )
+        else:
+            print("ok   the committed report is finalized (not 'in progress')")
+
+        try:
+            hygiene_issues = sinan_defs.find_host_path_issues(
+                committed, repo=repo, extra_paths=(args.repo, args.tree)
+            )
+        except RuntimeError as exc:
+            raise Failure(f"host-path hygiene check failed: {exc}") from exc
+        if hygiene_issues:
+            problems.append(
+                f"{report} at {tip[:9]} contains {len(hygiene_issues)} "
+                "host-local path or local session UUID issue(s) — redact and "
+                "commit the report before ending or landing"
+            )
+            for issue in hygiene_issues:
+                print(f"     {issue}", file=sys.stderr)
+        else:
+            print("ok   the committed report has no host-local paths or local session UUIDs")
+
+    # A report committed but since edited is not the report the tip carries.
+    # Normalize CRLF to LF symmetrically so Git-normalized working trees
+    # (core.autocrlf=true, eol=crlf) match their LF index blobs while disk
+    # edits still fail.
+    if on_disk.is_file() and committed_bytes is not None:
+        committed_norm = committed_bytes.replace(b"\r\n", b"\n")
+        disk_norm = on_disk.read_bytes().replace(b"\r\n", b"\n")
+        if committed_norm == disk_norm:
+            print("ok   the committed report matches the file on disk")
+        else:
+            problems.append(
+                f"{report} differs from the copy committed at {tip[:9]} — commit the revision"
+            )
+
+    if not tree.is_dir():
+        problems.append(f"the tree the report was read from does not exist: {tree}")
+    else:
+        dirty = git(tree, "--no-optional-locks", "status", "--porcelain").strip()
+        if dirty:
+            count = len(dirty.splitlines())
+            problems.append(f"the tree {tree} is not clean: {count} path(s)")
+            for line in dirty.splitlines():
+                print(f"     {line}", file=sys.stderr)
+        else:
+            print(f"ok   the tree is clean: {tree}")
+
+
+    if problems:
+        print(f"{len(problems)} check(s) failed:", file=sys.stderr)
+        for problem in problems:
+            print(f"  {problem}", file=sys.stderr)
+        raise Failure("the run is not finishable: finish the report and commit it")
+    return 0
+
+
+def cmd_hygiene(args: argparse.Namespace) -> int:
+    """Check a run report or batch record for host-local paths and session UUIDs.
+
+    Allows `Status: in progress` so batch records and mid-run checkpoints can run
+    this guard before committing without triggering finalization checks.
+    """
+    repo = require_repo(args.repo)
+    raw_file = Path(args.file)
+    if raw_file.is_absolute():
+        target = raw_file
+    else:
+        top_raw = os.fsdecode(
+            git_bytes(repo, "rev-parse", "--show-toplevel").rstrip(b"\r\n")
+        )
+        if not top_raw:
+            raise Failure(f"git rev-parse --show-toplevel returned empty output in {repo}")
+        target = Path(top_raw) / raw_file
+    if not target.is_file():
+        raise Usage(f"--file is not an existing file: {args.file}")
+    try:
+        text = target.read_text(encoding="utf-8")
+    except _READ_ERRORS as exc:
+        raise Usage(f"cannot read --file {args.file}: {exc}") from exc
+    try:
+        issues = sinan_defs.find_host_path_issues(
+            text, repo=repo, extra_paths=(args.repo,)
+        )
+    except RuntimeError as exc:
+        raise Failure(f"host-path hygiene check failed: {exc}") from exc
+    if issues:
+        print(f"{len(issues)} hygiene issue(s) in {args.file}:", file=sys.stderr)
+        for issue in issues:
+            print(f"  {issue}", file=sys.stderr)
+        raise Failure(
+            f"{args.file} contains host-local paths or local session UUIDs — "
+            "redact them before committing"
+        )
+    print(f"ok   {args.file} has no host-local paths or local session UUIDs")
+    return 0
+
+
+# --- entry point -------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sinan-report",
+        description="Deterministic facts for a sinan-run report.",
+    )
+    subcommands = parser.add_subparsers(dest="operation", required=True)
+
+    rnd = subcommands.add_parser(
+        "round", help="commit membership, net diff delta and file-set widening for one round"
+    )
+    rnd.add_argument("--repo", required=True)
+    rnd.add_argument("--from", dest="since", required=True, metavar="REF",
+                     help="the round's start commit")
+    rnd.add_argument("--to", dest="until", required=True, metavar="REF",
+                     help="the round's end commit")
+    rnd.add_argument("--default-branch", required=True, metavar="REF",
+                     help="scopes both git instruments to the round's own commits")
+    rnd.add_argument("--report", metavar="PATH",
+                     help="exclude this run's repository-relative report from file metrics")
+    rnd.add_argument("--base", metavar="REF",
+                     help="active merge-base for net cumulative diff and per-file breakdown")
+    # Both file flags accumulate rather than overwrite: a caller who passes an
+    # entry's Files as one flag per path gets the same set as one flag with a
+    # space-separated list, instead of silently keeping only the last group.
+    rnd.add_argument("--entry-files", nargs="*", action="extend", default=[],
+                     metavar="PATH",
+                     help="the tracker entry's Files list; an item ending in / "
+                          "covers every path under it; exact raw-byte matching "
+                          "holds under UTF-8, C/POSIX ASCII, and single-byte "
+                          "legacy locales whose libc mbrtowc and Python "
+                          "os.fsencode codecs agree (e.g. ISO-8859-1); "
+                          "mismatched-codec (e.g. glibc MACINTOSH vs mac_roman "
+                          "on 0xc6/0xf0) or legacy multibyte locales stay "
+                          "non-crashing (exit 0) but outside exact argv byte "
+                          "fidelity; repeatable")
+    rnd.add_argument("--previous-files", nargs="*", action="extend", default=[],
+                     metavar="PATH",
+                     help="the previous round's file set; an item ending in / "
+                          "covers every path under it; exact raw-byte matching "
+                          "holds under UTF-8, C/POSIX ASCII, and single-byte "
+                          "legacy locales whose libc mbrtowc and Python "
+                          "os.fsencode codecs agree (e.g. ISO-8859-1); "
+                          "mismatched-codec (e.g. glibc MACINTOSH vs mac_roman "
+                          "on 0xc6/0xf0) or legacy multibyte locales stay "
+                          "non-crashing (exit 0) but outside exact argv byte "
+                          "fidelity; repeatable")
+    rnd.add_argument("--tag", action="append", default=[], metavar="TAG",
+                     help="a finding tag the orchestrator already assigned, e.g. "
+                          "'target: deliverable' or 'reach: contract-case'; repeatable")
+    rnd.set_defaults(run=cmd_round)
+
+    prov = subcommands.add_parser(
+        "provenance", help="validate the Sinan-* trailer block and render the roll-up"
+    )
+    prov.add_argument("--repo", required=True)
+    prov.add_argument("--range", required=True, metavar="A..B")
+    prov.add_argument("--default-branch", required=True, metavar="REF",
+                      help="an untrailered commit is an import only if this ref carries it")
+    prov.add_argument("--expect-file", metavar="PATH",
+                      help="a file holding the block sinan-preflight printed")
+    prov.add_argument("--trailers-only", action="store_true",
+                      help="validate trailers and print only the deduplicated "
+                           "Sinan-{Orchestrator,Builder,Reviewer}-* trailer lines")
+    prov.set_defaults(run=cmd_provenance)
+
+    chk = subcommands.add_parser(
+        "check", help="the report exists, is committed at the named branch's tip, "
+                      "and its tree is clean"
+    )
+    chk.add_argument("--repo", required=True)
+    chk.add_argument("--branch", required=True, metavar="REF",
+                     help="where the report is committed now: the loop branch before "
+                          "landing, the default branch after")
+    chk.add_argument("--report", required=True, metavar="PATH",
+                     help="the report's repository-relative path, as sinan-preflight named it")
+    chk.add_argument("--tree", required=True, metavar="PATH",
+                     help="the checkout holding that branch: the loop worktree before "
+                          "landing, the primary checkout after")
+    chk.set_defaults(run=cmd_check)
+
+    hyg = subcommands.add_parser(
+        "hygiene",
+        help="check a run report or batch record for host-local paths and local session UUIDs",
+    )
+    hyg.add_argument("--repo", required=True)
+    hyg.add_argument("--file", required=True, metavar="PATH",
+                     help="report or batch record path (repo-relative or absolute)")
+    hyg.set_defaults(run=cmd_hygiene)
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.run(args)
+    except Usage as exc:
+        print(f"sinan-report: {exc}", file=sys.stderr)
+        return 2
+    except Failure as exc:
+        print(f"sinan-report: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

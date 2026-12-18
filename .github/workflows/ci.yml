@@ -1,0 +1,38 @@
+# The acceptance gate is the project (docs/design/architecture.md "The
+# acceptance gate is the project"): run tests/gate.sh HEAD on every change,
+# covering every offline suite including the mutation harness in a clean commit
+# snapshot. The macOS (BSD userland) leg runs on manual workflow_dispatch so
+# hosted macOS runner queue timeouts do not cancel routine push/PR runs.
+name: ci
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+  pull_request:
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: offline verification gate
+        run: tests/gate.sh HEAD
+  harness-macos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: offline verification gate (Apple Bash, Git and BSD utilities)
+        run: |
+          # Use the selected Python but keep Homebrew out of the gate.
+          export PATH="$(dirname "$(command -v python3)"):/bin:/usr/bin:/usr/sbin:/sbin"
+          bash --version
+          git --version
+          python3 --version
+          tests/gate.sh HEAD

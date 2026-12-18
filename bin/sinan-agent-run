@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""Run one Sinan role through a target runtime CLI.
+
+Same-runtime Claude and Codex roles are native subagents; cross-runtime
+launches and Antigravity (`agy`) roles run through this executable.
+Its stdout is the role's final Markdown response; diagnostics and provenance
+metadata go to stderr.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+# What a valid definition is lives in sinan_defs.py beside this script, shared
+# with sinan-preflight so the two cannot drift. Never write bytecode into the
+# host's .sinan/bin/.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+_sinan_defs = importlib.import_module("sinan_defs")
+locale = importlib.import_module("locale")
+time = importlib.import_module("time")
+ADAPTER_MAX_TIMEOUT_SECONDS = _sinan_defs.ADAPTER_MAX_TIMEOUT_SECONDS
+ADAPTER_TIMEOUT_SECONDS = _sinan_defs.ADAPTER_TIMEOUT_SECONDS
+AGY_EFFORTS = _sinan_defs.AGY_EFFORTS
+AGY_ROLE_NAMES = _sinan_defs.AGY_ROLE_NAMES
+CLAUDE_EFFORTS = _sinan_defs.CLAUDE_EFFORTS
+CLAUDE_ROLE_NAMES = _sinan_defs.CLAUDE_ROLE_NAMES
+CODEX_ROLE_NAMES = _sinan_defs.CODEX_ROLE_NAMES
+CODEX_SANDBOXES = _sinan_defs.CODEX_SANDBOXES
+EFFORTS = _sinan_defs.EFFORTS
+RUNTIMES = _sinan_defs.RUNTIMES
+BindingError = _sinan_defs.BindingError
+DefinitionError = _sinan_defs.DefinitionError
+agy_stream_result = _sinan_defs.agy_stream_result
+claude_result_payload = _sinan_defs.claude_result_payload
+format_timeout = _sinan_defs.format_timeout
+load_agy_definition = _sinan_defs.load_agy_definition
+load_codex_definition = _sinan_defs.load_codex_definition
+read_claude_definition = _sinan_defs.read_claude_definition
+resolve_abs_path = _sinan_defs.resolve_abs_path
+resolve_codex_sandbox = _sinan_defs.resolve_codex_sandbox
+split_lf_lines = _sinan_defs.split_lf_lines
+validate_timeout = _sinan_defs.validate_timeout
+
+CLAUDE_PERMISSION_MODE = "acceptEdits"
+CLAUDE_ALLOWED_TOOLS = ("Bash(*)", "Edit", "Write")
+AGY_EXECUTION_MODE = "accept-edits"
+AGY_PERMISSION_SETTINGS = '{"permissions":{"allow":["command(*)"]}}'
+GIT_REPO_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+TERMINATE_GRACE_SECONDS = 3.0
+TERMINATE_POLL_INTERVAL_SECONDS = 0.02
+
+
+class RunnerError(Exception):
+    """A validation or output-contract failure."""
+
+
+class ChildFailure(Exception):
+    """A child runtime exited unsuccessfully."""
+
+    def __init__(self, runtime: str, returncode: int):
+        super().__init__(f"{runtime} exited with status {returncode}")
+        self.returncode = returncode
+
+
+def diagnostic(message: str) -> None:
+    print(f"sinan-agent-run: {message}", file=sys.stderr)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run a Sinan builder or reviewer through a target CLI."
+    )
+    parser.add_argument("--runtime", required=True, choices=tuple(RUNTIMES))
+    parser.add_argument("--role", required=True, choices=tuple(CLAUDE_ROLE_NAMES))
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--effort", required=True, choices=EFFORTS)
+    parser.add_argument("--cwd", required=True, type=Path)
+    parser.add_argument("--sandbox", choices=CODEX_SANDBOXES)
+    parser.add_argument("--timeout-seconds", default=None)
+    args = parser.parse_args(argv)
+
+    if not args.model.strip():
+        parser.error("--model must not be empty")
+    if args.timeout_seconds is None:
+        args.timeout_seconds = ADAPTER_TIMEOUT_SECONDS
+    else:
+        try:
+            args.timeout_seconds = validate_timeout(args.timeout_seconds)
+        except BindingError:
+            parser.error(
+                "--timeout-seconds must be a positive finite number of seconds "
+                f"(at most {format_timeout(ADAPTER_MAX_TIMEOUT_SECONDS)})"
+            )
+    if args.runtime != "codex" and args.sandbox is not None:
+        parser.error("--sandbox applies only to the Codex adapter")
+    args.sandbox_source = None
+    if args.runtime == "codex":
+        args.sandbox_source = "explicit" if args.sandbox is not None else "default"
+        args.sandbox = resolve_codex_sandbox(args.role, args.sandbox)
+    if args.runtime == "claude" and args.effort not in CLAUDE_EFFORTS:
+        parser.error(f"Claude does not support effort {args.effort!r}")
+    if args.runtime == "agy" and args.effort not in AGY_EFFORTS:
+        parser.error(f"Antigravity does not support effort {args.effort!r}")
+    if args.runtime == "agy":
+        lower_model = args.model.lower()
+        for suffix in AGY_EFFORTS:
+            if lower_model.endswith(f"-{suffix}") and suffix != args.effort:
+                parser.error(
+                    f"Antigravity model {args.model!r} effort suffix {suffix!r} "
+                    f"conflicts with --effort {args.effort!r}"
+                )
+
+    args.cwd = args.cwd.resolve()
+    if not args.cwd.is_dir():
+        parser.error(f"--cwd is not a directory: {args.cwd}")
+    return args
+
+
+def require_executable(name: str) -> str:
+    executable = shutil.which(name)
+    if executable is None:
+        raise RunnerError(f"required executable not found on PATH: {name}")
+    return executable
+
+
+def _child_encoding() -> str:
+    return "utf-8" if sys.flags.utf8_mode else locale.getencoding()
+
+
+def _decode_child_output(data: bytes, encoding: str, *, errors: str) -> str:
+    return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _close_process_streams(process: subprocess.Popen[Any]) -> None:
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    # Darwin can briefly return EPERM while the last member is exiting.
+    # Only ESRCH proves the group is gone. Surface a persistent denial.
+    try:
+        os.killpg(pgid, sig)
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+        time.sleep(TERMINATE_POLL_INTERVAL_SECONDS)
+        os.killpg(pgid, sig)
+
+
+def _kill_and_reap_process_group(process: subprocess.Popen[Any], pgid: int) -> None:
+    try:
+        _signal_group(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def terminate_process_group(process: subprocess.Popen[Any]) -> None:
+    pgid = process.pid
+    try:
+        try:
+            _signal_group(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            process.wait()
+            return
+
+        deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
+        while True:
+            leader_exited = process.poll() is not None
+            if leader_exited:
+                try:
+                    _signal_group(pgid, 0)
+                except ProcessLookupError:
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not leader_exited:
+                try:
+                    process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    break
+            else:
+                time.sleep(min(remaining, TERMINATE_POLL_INTERVAL_SECONDS))
+        _kill_and_reap_process_group(process, pgid)
+    except BaseException:
+        _kill_and_reap_process_group(process, pgid)
+        raise
+
+
+def run_child(
+    command: list[str],
+    *,
+    cwd: Path,
+    prompt: str,
+    env: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int, str, str]:
+    encoding = _child_encoding()
+    prompt_bytes = prompt.encode(encoding)
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        raw_stdout, raw_stderr = process.communicate(
+            prompt_bytes, timeout=timeout_seconds
+        )
+        stdout = _decode_child_output(raw_stdout, encoding, errors="strict")
+        stderr = _decode_child_output(raw_stderr, encoding, errors="strict")
+    except subprocess.TimeoutExpired:
+        terminate_process_group(process)
+        raw_stdout, raw_stderr = process.communicate()
+        if raw_stderr:
+            sys.stderr.write(
+                _decode_child_output(raw_stderr, encoding, errors="replace")
+            )
+        if raw_stdout:
+            sys.stderr.write(
+                _decode_child_output(raw_stdout, encoding, errors="replace")
+            )
+        raise RunnerError(f"child timed out after {timeout_seconds:g} seconds")
+    except KeyboardInterrupt:
+        terminate_process_group(process)
+        raise RunnerError("interrupted; child process group terminated")
+    except BaseException:
+        terminate_process_group(process)
+        _close_process_streams(process)
+        process.wait()
+        raise
+    finally:
+        _close_process_streams(process)
+    return process.returncode, stdout, stderr
+
+
+def emit_metadata(metadata: dict[str, Any]) -> None:
+    diagnostic("metadata " + json.dumps(metadata, sort_keys=True, ensure_ascii=False))
+
+
+def load_claude_definition(args: argparse.Namespace) -> None:
+    role_name = CLAUDE_ROLE_NAMES[args.role]
+    definition = args.cwd / ".claude" / "agents" / f"{role_name}.md"
+    _, fields = read_claude_definition(definition)
+    expected = {"name": role_name, "model": args.model, "effort": args.effort}
+    for field, value in expected.items():
+        if fields.get(field) != value:
+            raise RunnerError(
+                f"Claude agent {definition} has {field}={fields.get(field)!r}; "
+                f"expected {value!r}"
+            )
+
+
+def run_claude(args: argparse.Namespace, prompt: str) -> str:
+    role_name = CLAUDE_ROLE_NAMES[args.role]
+    load_claude_definition(args)
+
+    command = [
+        require_executable("claude"),
+        "--print",
+        "--agent",
+        role_name,
+        "--model",
+        args.model,
+        "--effort",
+        args.effort,
+        "--permission-mode",
+        CLAUDE_PERMISSION_MODE,
+        "--allowedTools",
+        *CLAUDE_ALLOWED_TOOLS,
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+    ]
+    env = os.environ.copy()
+    # Ambient environment values outrank CLI/frontmatter selection. Replace
+    # both in the child so a parent shell cannot silently change this launch.
+    env["CLAUDE_CODE_SUBAGENT_MODEL"] = args.model
+    env["CLAUDE_CODE_EFFORT_LEVEL"] = args.effort
+    # The budget reaches the child's own Bash tool too. Its foreground cap —
+    # two minutes unless the child asks, ten at most — would otherwise cut a
+    # long gate inside the child, and a command that outlives that cap is left
+    # running, not stopped. No one command may outlive the run, so both are
+    # the run (design decision 18).
+    bash_timeout_ms = str(int(args.timeout_seconds * 1000))
+    env["BASH_DEFAULT_TIMEOUT_MS"] = bash_timeout_ms
+    env["BASH_MAX_TIMEOUT_MS"] = bash_timeout_ms
+
+    returncode, stdout, stderr = run_child(
+        command,
+        cwd=args.cwd,
+        prompt=prompt,
+        env=env,
+        timeout_seconds=args.timeout_seconds,
+    )
+    if stderr:
+        sys.stderr.write(stderr)
+    if returncode != 0:
+        if stdout:
+            sys.stderr.write(stdout)
+        raise ChildFailure("claude", returncode)
+
+    # Not a whole-stdout json.loads: the CLI leaks MCP client diagnostics onto
+    # stdout beside the result object (measured 2026-08-25 by sinan-preflight's
+    # probe), and a role run that succeeded must not fail closed on that noise.
+    try:
+        payload = claude_result_payload(stdout)
+    except ValueError as exc:
+        raise RunnerError(f"Claude returned malformed JSON: {exc}") from exc
+    if payload.get("is_error"):
+        raise RunnerError("Claude reported an error result")
+    result = payload.get("result")
+    if not isinstance(result, str) or not result.strip():
+        raise RunnerError("Claude JSON result has no non-empty final message")
+    if (
+        args.role == "reviewer"
+        and "details in the findings payload" in result.casefold()
+    ):
+        raise RunnerError(
+            "Claude reviewer referenced an omitted findings payload instead of "
+            "returning a complete inline verdict"
+        )
+
+    model_usage = payload.get("modelUsage")
+    if not isinstance(model_usage, dict):
+        raise RunnerError("Claude JSON result has no modelUsage object")
+    reported_models = sorted(model_usage)
+    if args.model not in model_usage:
+        raise RunnerError(
+            f"Claude reported models {reported_models!r}; requested model "
+            f"{args.model!r} was not used"
+        )
+    emit_metadata(
+        {
+            "runtime": "claude",
+            "role": args.role,
+            "requested_model": args.model,
+            "model_source": "CLAUDE_CODE_SUBAGENT_MODEL",
+            "resolved_effort": args.effort,
+            "effort_source": "CLAUDE_CODE_EFFORT_LEVEL",
+            "bash_timeout_ms": int(args.timeout_seconds * 1000),
+            "permission_mode": CLAUDE_PERMISSION_MODE,
+            "allowed_tools": list(CLAUDE_ALLOWED_TOOLS),
+            "reported_models": reported_models,
+            "usage": payload.get("usage"),
+            "cost_usd": payload.get("total_cost_usd"),
+        }
+    )
+    return result
+
+
+def load_codex_instructions(args: argparse.Namespace) -> str:
+    definition = args.cwd / ".codex" / "agents" / f"{CODEX_ROLE_NAMES[args.role]}.toml"
+    return load_codex_definition(definition, args.role)["developer_instructions"]
+
+
+def toml_string(value: str) -> str:
+    # JSON basic strings are accepted TOML basic strings for this input subset
+    # and correctly escape newlines, quotes, and backslashes.
+    return json.dumps(value, ensure_ascii=False)
+
+
+def find_codex_usage(events: list[dict[str, Any]]) -> Any:
+    for event in reversed(events):
+        usage = event.get("usage")
+        if usage is not None:
+            return usage
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("usage") is not None:
+            return item["usage"]
+    return None
+
+
+def clean_git_repo_env() -> dict[str, str]:
+    """Return a copy of os.environ without Git repo-selection overrides.
+
+    Inherited repository-selection variables (for example from a Git shell
+    alias) override `git -C <cwd>`. Clearing them keeps Git metadata discovery
+    and the spawned Codex process anchored to `--cwd` while preserving
+    unrelated Git environment variables.
+    """
+    env = os.environ.copy()
+    for var in GIT_REPO_ENV_VARS:
+        env.pop(var, None)
+    return env
+
+
+def codex_builder_add_dirs(cwd: Path) -> list[Path]:
+    """Git metadata directories a workspace-write Codex builder needs writable.
+
+    Codex's `workspace-write` sandbox mounts a checkout's `.git` (and a linked
+    worktree's `gitdir` target) read-only. Adding both `--git-common-dir`
+    (objects, refs) and `--git-dir` (index, HEAD, logs) via `--add-dir` lets
+    `git add` and `git commit` work in both primary checkouts and linked
+    worktrees (measured 2026-12-16 on codex-cli 0.178.0). Returns an empty list
+    if Git metadata discovery fails (when `git rev-parse --git-common-dir
+    --git-dir` cannot run, exits non-zero, or does not print two non-empty
+    paths).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--git-common-dir", "--git-dir"],
+            capture_output=True,
+            check=False,
+            env=clean_git_repo_env(),
+        )
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    raw_lines = result.stdout.split(b"\n")
+    if raw_lines and raw_lines[-1] == b"":
+        raw_lines.pop()
+    lines = [
+        raw_line.rstrip(b"\r").decode("utf-8", "surrogateescape")
+        for raw_line in raw_lines
+    ]
+    if len(lines) != 2 or any(not line for line in lines):
+        return []
+    dirs: list[Path] = []
+    for raw in lines:
+        resolved = resolve_abs_path(raw, cwd)
+        if resolved not in dirs:
+            dirs.append(resolved)
+    return dirs
+
+
+def run_codex(args: argparse.Namespace, prompt: str) -> str:
+    instructions = load_codex_instructions(args)
+    add_dirs = (
+        codex_builder_add_dirs(args.cwd)
+        if args.role == "builder" and args.sandbox == "workspace-write"
+        else []
+    )
+    with tempfile.TemporaryDirectory(prefix="sinan-agent-run-") as temp_dir:
+        final_path = Path(temp_dir) / "final.md"
+        command = [
+            require_executable("codex"),
+            "exec",
+            "--ephemeral",
+            "--model",
+            args.model,
+            "--sandbox",
+            args.sandbox,
+        ]
+        for extra_dir in add_dirs:
+            command.extend(["--add-dir", str(extra_dir)])
+        command.extend(
+            [
+                "-C",
+                str(args.cwd),
+                "-c",
+                f"model_reasoning_effort={toml_string(args.effort)}",
+                "-c",
+                f"developer_instructions={toml_string(instructions)}",
+                "--json",
+                "--output-last-message",
+                str(final_path),
+                "-",
+            ]
+        )
+        returncode, stdout, stderr = run_child(
+            command,
+            cwd=args.cwd,
+            prompt=prompt,
+            env=clean_git_repo_env(),
+            timeout_seconds=args.timeout_seconds,
+        )
+        if stderr:
+            sys.stderr.write(stderr)
+        if returncode != 0:
+            if stdout:
+                sys.stderr.write(stdout)
+            raise ChildFailure("codex", returncode)
+
+        events: list[dict[str, Any]] = []
+        for line_number, line in enumerate(split_lf_lines(stdout), start=1):
+            if not line.strip(" \t"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise RunnerError(
+                    f"Codex returned malformed JSONL at line {line_number}: {exc}"
+                ) from exc
+            if not isinstance(event, dict):
+                raise RunnerError(
+                    f"Codex JSONL event at line {line_number} is not an object"
+                )
+            events.append(event)
+        if not events:
+            raise RunnerError("Codex returned no JSONL events")
+        if not final_path.is_file():
+            raise RunnerError("Codex did not write --output-last-message")
+        result = final_path.read_text(encoding="utf-8")
+        if not result.strip():
+            raise RunnerError("Codex final message is empty")
+
+    emit_metadata(
+        {
+            "runtime": "codex",
+            "role": args.role,
+            "requested_model": args.model,
+            "resolved_effort": args.effort,
+            "sandbox": args.sandbox,
+            "sandbox_source": args.sandbox_source,
+            "add_dirs": [str(extra_dir) for extra_dir in add_dirs],
+            "event_count": len(events),
+            "usage": find_codex_usage(events),
+        }
+    )
+    return result
+
+
+def run_agy(args: argparse.Namespace, prompt: str) -> str:
+    role_name = AGY_ROLE_NAMES[args.role]
+    definition = args.cwd / ".agents" / "agents" / role_name / "agent.md"
+    load_agy_definition(definition, args.role)
+
+    command = [
+        require_executable("agy"),
+        "--agent",
+        role_name,
+        "--model",
+        args.model,
+        "--effort",
+        args.effort,
+        "--mode",
+        AGY_EXECUTION_MODE,
+        "--settings",
+        AGY_PERMISSION_SETTINGS,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ]
+    stream_input = (
+        json.dumps(
+            {"event": "user", "message": {"content": prompt}}, ensure_ascii=False
+        )
+        + "\n"
+    )
+    returncode, stdout, stderr = run_child(
+        command,
+        cwd=args.cwd,
+        prompt=stream_input,
+        env=os.environ.copy(),
+        timeout_seconds=args.timeout_seconds,
+    )
+    if stderr:
+        sys.stderr.write(stderr)
+    if returncode != 0:
+        if stdout:
+            sys.stderr.write(stdout)
+        raise ChildFailure("agy", returncode)
+
+    try:
+        init_payload, result_payload, event_count = agy_stream_result(stdout)
+    except ValueError as exc:
+        raise RunnerError(f"Antigravity returned malformed stream JSON: {exc}") from exc
+    status = result_payload.get("status")
+    if status != "SUCCESS":
+        detail = result_payload.get("error")
+        suffix = f": {detail}" if isinstance(detail, str) and detail.strip() else ""
+        raise RunnerError(f"Antigravity reported non-success status {status!r}{suffix}")
+    response = result_payload.get("response")
+    if not isinstance(response, str) or not response.strip():
+        raise RunnerError("Antigravity stream result has no non-empty final response")
+    if (
+        args.role == "reviewer"
+        and "details in the findings payload" in response.casefold()
+    ):
+        raise RunnerError(
+            "Antigravity reviewer referenced an omitted findings payload instead of "
+            "returning a complete inline verdict"
+        )
+
+    reported_model = (
+        init_payload.get("model") if isinstance(init_payload, dict) else None
+    )
+    if reported_model != args.model:
+        raise RunnerError(
+            f"Antigravity reported model {reported_model!r}; requested model "
+            f"{args.model!r} was not used"
+        )
+    reported_agent = (
+        init_payload.get("agent") if isinstance(init_payload, dict) else None
+    )
+    if reported_agent != role_name:
+        raise RunnerError(
+            f"Antigravity reported agent {reported_agent!r}; requested agent "
+            f"{role_name!r} was not used"
+        )
+    emit_metadata(
+        {
+            "runtime": "agy",
+            "role": args.role,
+            "agent": reported_agent,
+            "requested_model": args.model,
+            "reported_model": reported_model,
+            "resolved_effort": args.effort,
+            "execution_mode": AGY_EXECUTION_MODE,
+            "permission_mode": init_payload.get("permission_mode")
+            if isinstance(init_payload, dict)
+            else None,
+            "conversation_id": result_payload.get("conversation_id"),
+            "event_count": event_count,
+            "usage": result_payload.get("usage"),
+            "duration_seconds": result_payload.get("duration_seconds"),
+        }
+    )
+    return response
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        prompt = sys.stdin.read()
+    except (OSError, UnicodeError) as exc:
+        diagnostic(f"cannot read prompt from stdin: {exc}")
+        return 2
+    if not prompt.strip():
+        diagnostic("prompt stdin is empty")
+        return 2
+
+    try:
+        if args.runtime == "claude":
+            result = run_claude(args, prompt)
+        elif args.runtime == "codex":
+            result = run_codex(args, prompt)
+        else:
+            result = run_agy(args, prompt)
+    except ChildFailure as exc:
+        diagnostic(str(exc))
+        return exc.returncode if 0 < exc.returncode < 256 else 1
+    except (RunnerError, DefinitionError, OSError) as exc:
+        diagnostic(str(exc))
+        return 2
+
+    sys.stdout.write(result)
+    if not result.endswith("\n"):
+        sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

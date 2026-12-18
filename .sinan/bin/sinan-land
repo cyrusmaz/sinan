@@ -1,0 +1,1335 @@
+#!/usr/bin/env python3
+"""Land a finished loop branch from the primary checkout.
+
+    .sinan/bin/sinan-land <branch> [--repo <dir>] [--worktree <path>]
+                           [--default-branch <name>] [--message-file <file>]
+                           [--report <path>] [--expected-default-tree <sha>]
+                           [--expected-merge-tree <sha>] [--ignore-dir <rel-path>]...
+
+The deterministic landing sequence of sinan-run §4, as a script (design
+decision 12, ported to stdlib Python 3.11+ alongside `bin/sinan-land-squash`
+and `bin/sinan-todo`). One mode, two outcomes: the sanctioned states land, and
+every other state is a named refusal. User approval of the
+verdict happens before this script runs; that is judgment, not sequence. Needs
+git >= 2.38 (`git merge-tree --write-tree`) and Python 3.11+ (standard library only).
+
+For a reviewed landing (--report, --message-file or a tree guard), the
+prospective result must match --expected-merge-tree, defaulting to the
+validated branch tree. Only explicit report directories may differ.
+Such landings refuse custom branch merge options that merge-tree cannot
+model. If a hook changes the committed result, stop before cleanup.
+
+What lands:
+  - clean primary, default in sync with its upstream, ahead of it, or
+    fast-forwardable from it: the `--no-ff` merge with `--message-file` as
+    the commit body (plus validated `Sinan-*` actor trailers when present),
+    then worktree removal and branch deletion only after the merge is proven
+    landed;
+  - the one sanctioned divergence shape (sinan-run §4): the local default
+    carries unpushed commits, origin moved, and the branch already contains
+    the upstream from a mid-run sync — proven with `git merge-base
+    --is-ancestor`; the merge is then the resolution and no pull happens;
+  - no upstream configured at all: land on the local default, and say so;
+  - a default that already contains the branch (an earlier run, or the
+    forge): pure cleanup, proven by ref name — the checkout and any
+    uncommitted state are not touched, and a `--message-file` verdict that
+    was recorded nowhere is said out loud.
+
+Refusals name the reason on stderr and restore the starting checkout if
+switched. A completed merge is never rolled back. After the result check
+and cleanup, `sinan-todo check refs/heads/<default>` runs last when an executable
+`sinan-todo` sits beside this script.
+
+Squash-policy hosts do not land through this script: use sibling
+`sinan-land-squash` for proven squash cleanup (design decision 22).
+
+Exit codes: 0 landed/cleaned up, 1 named refusal, 2 usage/argument error or
+pre-3.11 Python (127 from `/usr/bin/env` if `python3` is missing from PATH).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+if sys.version_info < (3, 11):
+    sys.stderr.buffer.write(
+        b"sinan-land: the system python3 is older than 3.11, which sinan requires "
+        b"\xe2\x80\x94 install a newer python3\n"
+    )
+    raise SystemExit(2)
+
+# Never write bytecode into the host's .sinan/bin/.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import sinan_defs  # noqa: E402  (sibling module under bin/)
+except ModuleNotFoundError as exc:
+    if exc.name == "sinan_defs":
+        sys.stderr.buffer.write(
+            b"sinan-land: sinan_defs.py is missing beside this script "
+            b"\xe2\x80\x94 .sinan/bin/ must ship whole, with sinan_defs.py beside this script\n"
+        )
+        raise SystemExit(1)
+    raise
+
+USAGE = (
+    "usage: sinan-land <branch> [--repo <dir>] [--worktree <path>] "
+    "[--default-branch <name>] [--message-file <file>] [--report <path>] "
+    "[--expected-default-tree <sha> [--ignore-dir <rel-path>]...] [--expected-merge-tree <sha>]\n"
+)
+
+HEX40_RE = re.compile(r"[0-9a-fA-F]{40}")
+
+NOT_MERGEABLE_RE = re.compile(r"(^|[^A-Za-z0-9_])NOT\s+MERGEABLE($|[^A-Za-z0-9_])")
+STANDALONE_NOT_RE = re.compile(r"^NOT\s+MERGEABLE($|[^A-Za-z0-9_])")
+VERDICT_LINE_RE = re.compile(r"^verdict[*_\s]*:(.*)$", re.IGNORECASE)
+MD_EDGE_RE = re.compile(r"^[\s*_]+|[\s*_]+$")
+WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+
+
+class Failure(Exception):
+    """Named refusal: exit 1."""
+
+
+class Usage(Exception):
+    """Usage or argument error: exit 2."""
+
+
+def write_out(text: str) -> None:
+    """Write UTF-8 bytes directly so ASCII stdio codecs never fail on non-ASCII refs."""
+    sys.stdout.buffer.write(text.encode("utf-8", "surrogateescape"))
+    sys.stdout.buffer.flush()
+
+
+def write_err(text: str) -> None:
+    """Write UTF-8 bytes directly so ASCII stdio codecs never fail on em-dashes or paths."""
+    sys.stderr.buffer.write(text.encode("utf-8", "surrogateescape"))
+    sys.stderr.buffer.flush()
+
+
+def note(message: str) -> None:
+    write_err(f"sinan-land: {message}\n")
+
+
+def git_run(
+    cwd: Path,
+    *args: str,
+    input_bytes: bytes | None = None,
+    lc_all_c: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return sinan_defs.git_run(cwd, *args, input_bytes=input_bytes, lc_all_c=lc_all_c)
+    except OSError as exc:
+        raise Usage(f"cannot run git: {exc}") from exc
+
+
+def git_out(cwd: Path, *args: str) -> str:
+    proc = git_run(cwd, *args)
+    if proc.returncode != 0:
+        err = sinan_defs.git_error(proc.stderr.decode("utf-8", "replace"))
+        raise Failure(f"git {' '.join(args)} failed (exit {proc.returncode}): {err}")
+    return proc.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+
+
+def git_path_out(cwd: Path, *args: str) -> str:
+    """Run git in `cwd` and decode a filesystem path with os.fsdecode (C-locale safe)."""
+    proc = git_run(cwd, *args)
+    if proc.returncode != 0:
+        err = sinan_defs.git_error(proc.stderr.decode("utf-8", "replace"))
+        raise Failure(f"git {' '.join(args)} failed (exit {proc.returncode}): {err}")
+    return os.fsdecode(proc.stdout.rstrip(b"\r\n"))
+
+
+def verify_tree(
+    toplevel: Path,
+    sinan_verify: Path,
+    expected_tree: str,
+    target_ref: str,
+    ignore_dirs: list[str],
+    label: str,
+) -> None:
+    """Verify `target_ref`'s tree against `expected_tree` via sinan-verify."""
+    cmd = [
+        os.fsencode(sinan_verify),
+        b"tree-match",
+        b"--repo",
+        sinan_defs._to_fs_bytes(toplevel),
+        b"--expected-tree",
+        expected_tree.encode("ascii"),
+        b"--rev",
+        sinan_defs._to_fs_bytes(target_ref),
+    ]
+    for d in ignore_dirs:
+        cmd.extend([b"--ignore-dir", sinan_defs._to_fs_bytes(d)])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, check=False)
+    except OSError as exc:
+        raise Usage(f"cannot run sinan-verify: {exc}") from exc
+    if proc.returncode == 0:
+        return
+    err = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+    if proc.returncode == 2:
+        raise Usage(err or "invalid tree or --ignore-dir argument")
+    raise Failure(
+        f"{label} {target_ref} drifted from certified tree "
+        f"{expected_tree}: {err}"
+    )
+
+
+def git_opt(cwd: Path, *args: str) -> str | None:
+    proc = git_run(cwd, *args)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+
+
+def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
+    """`git merge-base --is-ancestor` answers 0 or 1; anything else stops."""
+    proc = git_run(cwd, "merge-base", "--is-ancestor", ancestor, descendant)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    combined = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+    raise Failure(
+        f"git merge-base --is-ancestor {ancestor} {descendant} failed "
+        f"(exit {proc.returncode}): {sinan_defs.git_error(combined)}"
+    )
+
+
+def read_status_record(directory: Path, what: str, *status_flags: str) -> str:
+    """Read `git status --porcelain` with both unreadable-tree observers.
+
+    Streams stay apart via subprocess pipes (no temp file needed): stderr is
+    classified line-by-line by `sinan_defs.is_unreadable_status_line`, and when
+    stderr names nothing, `sinan_defs.find_unreadable_submodule_root` probes
+    every index gitlink directory for its search bit (`os.X_OK`).
+    """
+    proc = git_run(directory, "status", "--porcelain", *status_flags, lc_all_c=True)
+    stderr_text = proc.stderr.decode("utf-8", "replace")
+    if proc.returncode != 0:
+        raise Failure(
+            f"git status failed in {directory}: {sinan_defs.git_error(stderr_text)} — {what}"
+        )
+    record = proc.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+    unreadable = ""
+    for raw_line in stderr_text.split("\n"):
+        line = raw_line.rstrip("\r")
+        if sinan_defs.is_unreadable_status_line(line):
+            unreadable = line
+            break
+    if not unreadable:
+        try:
+            bad_root = sinan_defs.find_unreadable_submodule_root(directory)
+        except RuntimeError as exc:
+            raise Failure(
+                f"git ls-files failed in {directory}, so the submodules its index "
+                f"names went unprobed — {what}"
+            ) from exc
+        if bad_root is not None:
+            unreadable = (
+                f"the submodule root {sinan_defs.render_index_path(bad_root)} "
+                "cannot be entered"
+            )
+    if not unreadable:
+        return record
+    if record:
+        note(
+            f"git status could not read all of {directory}: {unreadable} "
+            "— the state it did record is not necessarily all there is"
+        )
+        return record
+    raise Failure(
+        f"git status could not read {directory}: {unreadable} "
+        "— it skips such a path, exits 0 and answers an empty record, so "
+        f"nothing here proves the tree; {what}"
+    )
+
+
+def strip_md_edge(text: str) -> str:
+    return MD_EDGE_RE.sub("", text.rstrip("\r"))
+
+
+def line_has_not_mergeable(line: str) -> bool:
+    return NOT_MERGEABLE_RE.search(line) is not None
+
+
+def verdict_value_is_mergeable(value: str) -> bool:
+    if "|" in value or line_has_not_mergeable(value):
+        return False
+    if value == "MERGEABLE":
+        return True
+    if value.startswith("MERGEABLE"):
+        nxt = value[len("MERGEABLE") : len("MERGEABLE") + 1]
+        return WORD_CHAR_RE.fullmatch(nxt) is None
+    return False
+
+
+def verdict_is_mergeable(raw_bytes: bytes) -> bool:
+    """Verify `--message-file` bytes state a `MERGEABLE` verdict outside code fences.
+
+    Rules (matching sinan-branch-review §6 and concise verdicts):
+    - NUL bytes are never valid in a verdict file and are refused.
+    - Lines inside CommonMark fenced code blocks (``` / ~~~) are ignored.
+    - No unfenced standalone line may begin with `NOT MERGEABLE`.
+    - If one or more explicit `Verdict:` lines appear, EVERY such line must
+      resolve to `MERGEABLE` (never `NOT MERGEABLE`, never a `|` placeholder,
+      never empty).
+    - If no `Verdict:` line appears, no line may contain `NOT MERGEABLE`, and
+      at least one line must begin with exact token `MERGEABLE`.
+    """
+    if b"\x00" in raw_bytes:
+        return False
+    text = raw_bytes.decode("utf-8", "replace")
+    saw_verdict_line = False
+    all_verdict_ok = True
+    saw_bare_mergeable = False
+    saw_not_mergeable = False
+    saw_standalone_not = False
+
+    for raw in sinan_defs.iter_unfenced_lines(text):
+        cleaned = strip_md_edge(raw)
+        match = VERDICT_LINE_RE.match(cleaned)
+        if match:
+            saw_verdict_line = True
+            val = strip_md_edge(match.group(1))
+            if not verdict_value_is_mergeable(val):
+                all_verdict_ok = False
+        else:
+            if STANDALONE_NOT_RE.match(cleaned):
+                saw_standalone_not = True
+            if line_has_not_mergeable(raw):
+                saw_not_mergeable = True
+            if verdict_value_is_mergeable(cleaned):
+                saw_bare_mergeable = True
+
+    if saw_standalone_not:
+        return False
+    if saw_verdict_line:
+        return all_verdict_ok
+    return saw_bare_mergeable and not saw_not_mergeable
+
+
+def load_worktrees(toplevel: Path) -> list[tuple[Path, str | None]]:
+    try:
+        return sinan_defs.parse_worktrees(toplevel)
+    except RuntimeError as exc:
+        raise Failure(str(exc)) from exc
+
+
+def lookup_worktree_by_path(
+    toplevel: Path, target: Path
+) -> tuple[Path, str | None] | None:
+    for wt_path, wt_branch in load_worktrees(toplevel):
+        if wt_path == target:
+            return wt_path, wt_branch
+    return None
+
+
+def lookup_worktree_by_branch(
+    toplevel: Path, branch: str
+) -> tuple[Path, str | None] | None:
+    for wt_path, wt_branch in load_worktrees(toplevel):
+        if wt_branch == branch:
+            return wt_path, wt_branch
+    return None
+
+
+def resolve_branch_range(
+    toplevel: Path, default: str, branch: str
+) -> tuple[str, str] | None:
+    """Compute `<merge-base>..refs/heads/<branch>` and the import ref."""
+    base = git_opt(toplevel, "merge-base", f"refs/heads/{default}", f"refs/heads/{branch}")
+    if not base:
+        return None
+    import_ref = f"refs/heads/{default}"
+    up = git_opt(
+        toplevel,
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        f"{default}@{{upstream}}",
+    )
+    if up and git_opt(toplevel, "rev-parse", "--verify", "--quiet", f"{up}^{{commit}}"):
+        import_ref = up
+        up_base = git_opt(toplevel, "merge-base", up, f"refs/heads/{branch}")
+        if up_base:
+            tip = git_opt(toplevel, "rev-parse", f"refs/heads/{branch}")
+            if tip and up_base != tip and is_ancestor(toplevel, base, up_base):
+                base = up_base
+    return f"{base}..refs/heads/{branch}", import_ref
+
+
+def restore_head(
+    toplevel: Path, original_branch: str | None, original_head: str | None
+) -> None:
+    now = git_opt(toplevel, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if now is None:
+        now = git_opt(toplevel, "rev-parse", "--verify", "--quiet", "HEAD") or ""
+    if original_branch and now != original_branch:
+        proc = git_run(toplevel, "switch", "--quiet", original_branch)
+        if proc.returncode == 0:
+            note(f"the checkout is back on {original_branch}")
+        else:
+            note(f"could not return the checkout to {original_branch} — it is on {now}")
+    elif not original_branch and original_head and now != original_head:
+        proc = git_run(toplevel, "switch", "--quiet", "--detach", original_head)
+        if proc.returncode == 0:
+            note(f"the checkout is back on {original_head} (detached)")
+        else:
+            note(f"could not return the checkout to {original_head} — it is on {now}")
+
+
+def parse_args(argv: list[str]) -> dict[str, object]:
+    opts: dict[str, object] = {
+        "branch": "",
+        "repo": "",
+        "worktree": "",
+        "default": "",
+        "message_file": "",
+        "report": "",
+        "expected_default_tree": "",
+        "expected_merge_tree": "",
+        "ignore_dirs": [],
+    }
+    flag_map = {
+        "--repo": "repo",
+        "--worktree": "worktree",
+        "--default-branch": "default",
+        "--message-file": "message_file",
+        "--report": "report",
+        "--expected-default-tree": "expected_default_tree",
+        "--expected-merge-tree": "expected_merge_tree",
+    }
+
+    def bad_usage() -> None:
+        write_err(USAGE)
+        raise SystemExit(2)
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--ignore-dir":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                bad_usage()
+            ignore_list = opts["ignore_dirs"]
+            assert isinstance(ignore_list, list)
+            ignore_list.append(argv[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--ignore-dir="):
+            val = arg[len("--ignore-dir=") :]
+            if not val:
+                bad_usage()
+            ignore_list = opts["ignore_dirs"]
+            assert isinstance(ignore_list, list)
+            ignore_list.append(val)
+            i += 1
+            continue
+        if arg in flag_map:
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                bad_usage()
+            opts[flag_map[arg]] = argv[i + 1]
+            i += 2
+            continue
+        matched_eq = False
+        for flag, key in flag_map.items():
+            prefix = f"{flag}="
+            if arg.startswith(prefix):
+                val = arg[len(prefix) :]
+                if not val:
+                    bad_usage()
+                opts[key] = val
+                matched_eq = True
+                break
+        if matched_eq:
+            i += 1
+            continue
+        if arg.startswith("-"):
+            bad_usage()
+        if opts["branch"]:
+            bad_usage()
+        opts["branch"] = arg
+        i += 1
+
+    if not opts["branch"]:
+        bad_usage()
+    return opts
+
+
+def main(argv: list[str] | None = None) -> int:
+    opts = parse_args(sys.argv[1:] if argv is None else argv)
+    branch = sinan_defs._to_fs_bytes(str(opts["branch"])).decode("utf-8", "surrogateescape")
+    raw_repo = str(opts["repo"])
+    raw_worktree = str(opts["worktree"])
+    explicit_default = (
+        sinan_defs._to_fs_bytes(str(opts["default"])).decode("utf-8", "surrogateescape")
+        if opts["default"]
+        else None
+    )
+    raw_message_file = str(opts["message_file"])
+    report = str(opts["report"])
+    raw_expected_default_tree = str(opts["expected_default_tree"])
+    ignore_dirs = list(opts["ignore_dirs"]) if isinstance(opts["ignore_dirs"], list) else []
+
+    caller_cwd = Path.cwd()
+    bin_dir = Path(__file__).resolve().parent
+
+    toplevel: Path | None = None
+    original_branch: str | None = None
+    original_head: str | None = None
+    default = ""
+    merged_this_run = False
+    cleanup_done = False
+
+    try:
+        if report and report.startswith("/"):
+            raise Usage(f"--report must be a repository-relative path: {report}")
+
+        if ignore_dirs and not raw_expected_default_tree:
+            raise Usage("--ignore-dir requires --expected-default-tree")
+        expected_default_tree: str | None = None
+        if raw_expected_default_tree:
+            if not HEX40_RE.fullmatch(raw_expected_default_tree):
+                raise Usage(
+                    "--expected-default-tree must be a full 40-character hex SHA, "
+                    f"got: {raw_expected_default_tree!r}"
+                )
+            expected_default_tree = raw_expected_default_tree.lower()
+
+        expected_merge_tree = str(opts["expected_merge_tree"]).lower()
+        if expected_merge_tree and not HEX40_RE.fullmatch(expected_merge_tree):
+            raise Usage("--expected-merge-tree must be a full 40-character hex SHA")
+
+        message_file: Path | None = None
+        if raw_message_file:
+            candidate_msg = Path(raw_message_file)
+            if not (candidate_msg.is_file() and os.access(candidate_msg, os.R_OK)):
+                raise Usage(f"message file is not a readable file: {raw_message_file}")
+            message_file = sinan_defs.resolve_abs_path(raw_message_file, caller_cwd)
+
+        worktree: Path | None = None
+        if raw_worktree:
+            worktree = sinan_defs.resolve_abs_path(raw_worktree, caller_cwd)
+
+        if raw_repo:
+            repo_dir = Path(raw_repo)
+            if not repo_dir.is_dir():
+                raise Usage(f"--repo is not a directory: {raw_repo}")
+            if not os.access(repo_dir, os.X_OK):
+                raise Usage(f"cannot enter --repo directory: {raw_repo}")
+            if git_opt(repo_dir, "rev-parse", "--is-inside-work-tree") != "true":
+                raise Usage(f"--repo is not a git checkout: {raw_repo}")
+        else:
+            repo_dir = caller_cwd
+            if git_opt(repo_dir, "rev-parse", "--is-inside-work-tree") != "true":
+                raise Usage("not inside a git checkout")
+
+        # 1. Primary checkout check (never a linked worktree).
+        git_dir = sinan_defs.resolve_abs_path(
+            git_path_out(repo_dir, "rev-parse", "--git-dir"), repo_dir
+        )
+        common_dir = sinan_defs.resolve_abs_path(
+            git_path_out(repo_dir, "rev-parse", "--git-common-dir"), repo_dir
+        )
+        if git_dir != common_dir:
+            raise Failure(
+                f"not the primary checkout — run from the checkout whose .git is "
+                f"{common_dir}, never from a worktree"
+            )
+        toplevel = Path(git_path_out(repo_dir, "rev-parse", "--show-toplevel")).resolve()
+
+        # Record starting HEAD so every failure restores it cleanly.
+        original_branch = git_opt(toplevel, "symbolic-ref", "--quiet", "--short", "HEAD")
+        if original_branch is None:
+            original_head = git_opt(toplevel, "rev-parse", "--verify", "--quiet", "HEAD")
+
+        # 2. Branch, rebase-in-progress, and default-branch resolution.
+        if git_opt(toplevel, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}") is None:
+            raise Failure(f"no local branch named {branch}")
+        rebase_state = sinan_defs.find_rebase_in_progress(common_dir, branch)
+        if rebase_state is not None:
+            raise Failure(
+                f"a rebase of {branch} is in progress ({rebase_state}) — "
+                "finish or abort it first; nothing was merged or removed"
+            )
+
+        try:
+            resolved_default, default_from = sinan_defs.resolve_default_branch(
+                toplevel, explicit_default
+            )
+        except sinan_defs.BindingError as exc:
+            raise Failure(str(exc)) from exc
+        if not resolved_default:
+            raise Failure(
+                "cannot resolve the default branch — bind it in .sinan/bindings.md "
+                "or pass --default-branch"
+            )
+        default = resolved_default
+        if not sinan_defs.ref_exists(toplevel, f"refs/heads/{default}"):
+            raise Failure(
+                f"no local branch named {default} — the default branch came from "
+                f"{default_from}; fix that source with the user"
+            )
+        if branch == default:
+            raise Failure(f"{branch} is the default branch, not a loop branch")
+
+        # 2b. Validate --worktree before anything is merged.
+        worktree_registered = False
+        if worktree is not None:
+            if worktree == toplevel:
+                raise Failure(
+                    f"--worktree names the primary checkout at {toplevel} — pass "
+                    "the loop's worktree; nothing was merged or removed"
+                )
+            by_path = lookup_worktree_by_path(toplevel, worktree)
+            if by_path is not None:
+                _, held_branch = by_path
+                if held_branch != branch:
+                    raise Failure(
+                        f"the worktree at {worktree} holds "
+                        f"{held_branch or 'a detached HEAD'}, not {branch} — "
+                        "nothing was merged or removed"
+                    )
+                worktree_registered = True
+            else:
+                by_branch = lookup_worktree_by_branch(toplevel, branch)
+                if by_branch is not None:
+                    holder_path, _ = by_branch
+                    if holder_path == toplevel:
+                        raise Failure(
+                            f"--worktree {worktree} is not a registered worktree, and "
+                            f"the primary checkout itself holds {branch} — switch it "
+                            "off the branch first; nothing was merged or removed"
+                        )
+                    raise Failure(
+                        f"--worktree {worktree} is not a registered worktree, but "
+                        f"{branch} is checked out in the worktree at {holder_path} — "
+                        "pass that path; nothing was merged or removed"
+                    )
+
+        # 3. Landing state: already an ancestor of default => pure cleanup.
+        if is_ancestor(toplevel, f"refs/heads/{branch}", f"refs/heads/{default}"):
+            landed_already = True
+            note(f"{default} already contains {branch} — nothing to merge; the cleanup is all that is left")
+        else:
+            landed_already = False
+
+        # 3b. Verdict file containment and MERGEABLE verification.
+        # Read once and retain the exact validated bytes so a subsequent
+        # `git switch` (or concurrent edit) cannot vanish or alter the verdict
+        # between validation and step 5's merge commit.
+        message_bytes: bytes | None = None
+        if message_file is not None and not landed_already:
+            by_branch = lookup_worktree_by_branch(toplevel, branch)
+            if by_branch is not None and by_branch[0] != toplevel:
+                branch_wt = by_branch[0]
+                try:
+                    message_file.relative_to(branch_wt)
+                except ValueError:
+                    pass
+                else:
+                    raise Failure(
+                        f"--message-file {message_file} is inside the worktree of "
+                        f"{branch} at {branch_wt} — write the verdict outside the "
+                        "repository or at an ignored path; nothing was merged or removed"
+                    )
+            try:
+                message_bytes = message_file.read_bytes()
+            except OSError as exc:
+                raise Failure(
+                    f"could not read --message-file {message_file}: {exc} — "
+                    "nothing was merged or removed"
+                ) from exc
+            if not verdict_is_mergeable(message_bytes):
+                raise Failure(
+                    f"--message-file {message_file} does not state a MERGEABLE verdict "
+                    "— resolve blockers and re-run sinan-branch-review before landing; "
+                    "nothing was merged or removed"
+                )
+
+        # 3c. Uncommitted or untracked state in the worktree the cleanup will remove.
+        if worktree_registered and not landed_already and worktree is not None and worktree.is_dir():
+            dirty_wt = read_status_record(
+                worktree,
+                f"cannot prove the worktree at {worktree} removable; nothing was merged or removed",
+            )
+            if dirty_wt:
+                raise Failure(
+                    f"the worktree at {worktree} has uncommitted or untracked state — "
+                    "'git worktree remove' would refuse it after the merge landed; "
+                    "commit or clear that state with the user; nothing was merged or removed"
+                )
+
+        # Pin branch tip before pre-land checks and step 4's fetch.
+        branch_tip_validated = ""
+        if not landed_already:
+            branch_tip_validated = git_out(toplevel, "show-ref", "--verify", "--hash", f"refs/heads/{branch}")
+
+        # 3d. Pre-land mechanical gate (--report <path>) + actor trailer extraction.
+        merge_trailers = ""
+        sinan_report = bin_dir / "sinan-report"
+        sinan_verify = bin_dir / "sinan-verify"
+        report_exec = sinan_report.is_file() and os.access(sinan_report, os.X_OK)
+        verify_exec = sinan_verify.is_file() and os.access(sinan_verify, os.X_OK)
+
+        if report and not landed_already:
+            if not report_exec:
+                raise Failure(
+                    f"no executable sinan-report beside this script in {bin_dir} — "
+                    f"cannot run pre-land checks for --report {report}; "
+                    "nothing was merged or removed"
+                )
+            if not verify_exec:
+                raise Failure(
+                    f"no executable sinan-verify beside this script in {bin_dir} — "
+                    f"cannot run pre-land checks for --report {report}; "
+                    "nothing was merged or removed"
+                )
+
+            range_pair = resolve_branch_range(toplevel, default, branch)
+            if range_pair is None:
+                raise Failure(
+                    f"cannot compute merge-base of {default} and {branch} for "
+                    "pre-land checks — nothing was merged or removed"
+                )
+            branch_range, branch_import_ref = range_pair
+
+            report_tree: Path | None = None
+            if worktree_registered and worktree is not None and worktree.is_dir():
+                report_tree = worktree
+            else:
+                by_branch = lookup_worktree_by_branch(toplevel, branch)
+                if by_branch is not None and by_branch[0] != toplevel and by_branch[0].is_dir():
+                    report_tree = by_branch[0]
+
+            if report_tree is not None:
+                try:
+                    rep_proc = subprocess.run(
+                        [
+                            os.fsencode(sinan_report),
+                            b"check",
+                            b"--repo",
+                            sinan_defs._to_fs_bytes(toplevel),
+                            b"--branch",
+                            sinan_defs._to_fs_bytes(f"refs/heads/{branch}"),
+                            b"--report",
+                            sinan_defs._to_fs_bytes(report),
+                            b"--tree",
+                            sinan_defs._to_fs_bytes(report_tree),
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                    )
+                except OSError as exc:
+                    raise Failure(
+                        f"pre-land report check failed: could not execute {sinan_report} "
+                        f"({exc}) — nothing was merged or removed"
+                    ) from exc
+                if rep_proc.returncode != 0:
+                    rep_out = rep_proc.stdout.decode("utf-8", "replace").rstrip("\n")
+                    if rep_out:
+                        write_err(rep_out + "\n")
+                    raise Failure(
+                        f"pre-land report check failed for {report} on {branch} — "
+                        "finalize and commit the report before landing; "
+                        "nothing was merged or removed"
+                    )
+                blob_proc = git_run(toplevel, "show", f"refs/heads/{branch}:{report}")
+                if blob_proc.returncode != 0:
+                    blob_err = sinan_defs.git_error(
+                        blob_proc.stderr.decode("utf-8", "replace")
+                    )
+                    raise Failure(
+                        f"pre-land report check failed: could not read {report} on "
+                        f"{branch} ({blob_err}) — nothing was merged or removed"
+                    )
+                report_blob = blob_proc.stdout.decode("utf-8", "replace")
+            else:
+                obj_type = git_opt(toplevel, "cat-file", "-t", f"refs/heads/{branch}:{report}")
+                if obj_type != "blob":
+                    raise Failure(
+                        f"pre-land report check failed: {branch} does not contain "
+                        f"{report} — commit the finalized report before landing; "
+                        "nothing was merged or removed"
+                    )
+                blob_proc = git_run(toplevel, "show", f"refs/heads/{branch}:{report}")
+                if blob_proc.returncode != 0:
+                    blob_err = sinan_defs.git_error(
+                        blob_proc.stderr.decode("utf-8", "replace")
+                    )
+                    raise Failure(
+                        f"pre-land report check failed: could not read {report} on "
+                        f"{branch} ({blob_err}) — nothing was merged or removed"
+                    )
+                report_blob = blob_proc.stdout.decode("utf-8", "replace")
+                if sinan_defs.status_is_in_progress(report_blob):
+                    raise Failure(
+                        f"pre-land report check failed: {report} on {branch} still "
+                        "has Status 'in progress' — finalize and commit the report "
+                        "before landing; nothing was merged or removed"
+                    )
+                if original_branch == branch:
+                    if not (toplevel / report).is_file():
+                        raise Failure(
+                            f"pre-land report check failed: {toplevel / report} does not "
+                            "exist on disk — commit or restore it before landing; "
+                            "nothing was merged or removed"
+                        )
+                    diff_proc = git_run(
+                        toplevel, "diff", "--quiet", f"refs/heads/{branch}", "--", report
+                    )
+                    if diff_proc.returncode != 0:
+                        raise Failure(
+                            f"pre-land report check failed: {report} has uncommitted "
+                            "edits on disk — commit the revision before landing; "
+                            "nothing was merged or removed"
+                        )
+
+            extra_roots: list[Path | str | None] = [toplevel, report_tree, worktree]
+            if raw_repo:
+                raw_repo_abs = os.path.normpath(
+                    raw_repo if raw_repo.startswith("/") else str(caller_cwd / raw_repo)
+                )
+                extra_roots.append(raw_repo_abs)
+                try:
+                    prefix_proc = sinan_defs.git_run(repo_dir, "rev-parse", "--show-prefix")
+                except OSError as exc:
+                    raise Failure(
+                        f"pre-land report hygiene check failed: cannot run git in "
+                        f"{repo_dir}: {exc} — nothing was merged or removed"
+                    ) from exc
+                if prefix_proc.returncode != 0:
+                    err = sinan_defs.git_error(prefix_proc.stderr.decode("utf-8", "replace"))
+                    raise Failure(
+                        f"pre-land report hygiene check failed: git rev-parse "
+                        f"--show-prefix failed in {repo_dir}: {err} — "
+                        "nothing was merged or removed"
+                    )
+                repo_prefix = os.fsdecode(
+                    prefix_proc.stdout.rstrip(b"\r\n")
+                ).rstrip("/")
+                if repo_prefix and raw_repo_abs.endswith(f"/{repo_prefix}"):
+                    extra_roots.append(raw_repo_abs[: -(len(repo_prefix) + 1)])
+            if raw_worktree:
+                extra_roots.append(
+                    os.path.normpath(
+                        raw_worktree
+                        if raw_worktree.startswith("/")
+                        else str(caller_cwd / raw_worktree)
+                    )
+                )
+            msg_paths: list[Path | str | None] = [message_file]
+            if raw_message_file:
+                msg_paths.append(
+                    os.path.normpath(
+                        raw_message_file
+                        if raw_message_file.startswith("/")
+                        else str(caller_cwd / raw_message_file)
+                    )
+                )
+            try:
+                hygiene_issues = sinan_defs.find_host_path_issues(
+                    report_blob,
+                    repo=toplevel,
+                    extra_paths=extra_roots,
+                    message_files=msg_paths,
+                )
+            except RuntimeError as exc:
+                raise Failure(
+                    f"pre-land report hygiene check failed: {exc} — "
+                    "nothing was merged or removed"
+                ) from exc
+            if hygiene_issues:
+                for issue in hygiene_issues:
+                    write_err(f"  {issue}\n")
+                raise Failure(
+                    f"pre-land report hygiene check failed for {report} on {branch}: "
+                    f"{len(hygiene_issues)} host-local path or local session UUID issue(s) — "
+                    "redact and commit the report before landing; "
+                    "nothing was merged or removed"
+                )
+
+            try:
+                prov_proc = subprocess.run(
+                    [
+                        os.fsencode(sinan_report),
+                        b"provenance",
+                        b"--trailers-only",
+                        b"--repo",
+                        sinan_defs._to_fs_bytes(toplevel),
+                        b"--range",
+                        sinan_defs._to_fs_bytes(branch_range),
+                        b"--default-branch",
+                        sinan_defs._to_fs_bytes(branch_import_ref),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+            except OSError as exc:
+                raise Failure(
+                    f"pre-land provenance check failed: could not execute {sinan_report} "
+                    f"({exc}) — nothing was merged or removed"
+                ) from exc
+            if prov_proc.returncode != 0:
+                prov_err = prov_proc.stderr.decode("utf-8", "replace").rstrip("\n")
+                if prov_err:
+                    write_err(prov_err + "\n")
+                raise Failure(
+                    f"pre-land provenance check failed on {branch} — repair Sinan-* "
+                    "trailers before landing; nothing was merged or removed"
+                )
+            merge_trailers = prov_proc.stdout.decode("utf-8", "replace").strip()
+            if not merge_trailers:
+                raise Failure(
+                    f"pre-land provenance check produced no Sinan-* actor trailers "
+                    f"on {branch} — nothing was merged or removed"
+                )
+
+            try:
+                cite_proc = subprocess.run(
+                    [
+                        os.fsencode(sinan_verify),
+                        b"citations",
+                        b"--repo",
+                        sinan_defs._to_fs_bytes(toplevel),
+                        b"--range",
+                        sinan_defs._to_fs_bytes(branch_range),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+            except OSError as exc:
+                raise Failure(
+                    f"pre-land citation check failed: could not execute {sinan_verify} "
+                    f"({exc}) — nothing was merged or removed"
+                ) from exc
+            if cite_proc.returncode != 0:
+                cite_out = cite_proc.stdout.decode("utf-8", "replace").rstrip("\n")
+                if cite_out:
+                    write_err(cite_out + "\n")
+                raise Failure(
+                    f"pre-land citation check failed on {branch} — repair broken "
+                    "file:line citations before landing; nothing was merged or removed"
+                )
+        elif not landed_already and report_exec:
+            # Best-effort actor trailer propagation when --report is omitted.
+            range_pair = resolve_branch_range(toplevel, default, branch)
+            if range_pair is not None:
+                branch_range, branch_import_ref = range_pair
+                try:
+                    prov_proc = subprocess.run(
+                        [
+                            os.fsencode(sinan_report),
+                            b"provenance",
+                            b"--trailers-only",
+                            b"--repo",
+                            sinan_defs._to_fs_bytes(toplevel),
+                            b"--range",
+                            sinan_defs._to_fs_bytes(branch_range),
+                            b"--default-branch",
+                            sinan_defs._to_fs_bytes(branch_import_ref),
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                except OSError:
+                    prov_proc = None
+                if prov_proc is not None and prov_proc.returncode == 0:
+                    candidate_trailers = prov_proc.stdout.decode("utf-8", "replace").strip()
+                    if candidate_trailers:
+                        merge_trailers = candidate_trailers
+
+        # 4. Sync the default branch (only when a merge is owed).
+        predicted_tree = None
+        if not landed_already:
+            dirty = read_status_record(
+                toplevel,
+                "cannot prove the primary checkout clean; resolve with the user",
+                "--untracked-files=no",
+            )
+            if dirty:
+                raise Failure(
+                    "the primary checkout has uncommitted changes — that is the "
+                    "user's state; landing waits for their say-so, never stash or reset it"
+                )
+
+            sw_proc = git_run(toplevel, "switch", "--quiet", default)
+            if sw_proc.returncode != 0:
+                sw_err = sw_proc.stderr.decode("utf-8", "replace").rstrip("\n")
+                if sw_err:
+                    write_err(sw_err + "\n")
+                raise Failure(f"could not switch to {default}")
+            if original_branch != default:
+                note(
+                    f"the checkout moves to {default} and stays there on success "
+                    "— the push follows it"
+                )
+
+            fast_forward = False
+            upstream_ref = git_opt(
+                toplevel,
+                "rev-parse",
+                "--symbolic-full-name",
+                f"{default}@{{upstream}}",
+            )
+            upstream = (
+                upstream_ref.removeprefix("refs/remotes/")
+                if upstream_ref
+                else None
+            )
+            if not upstream_ref or not upstream:
+                if git_opt(toplevel, "config", "--get", f"branch.{default}.merge") is not None:
+                    raise Failure(
+                        f"{default} has an upstream configured that resolves to no "
+                        "remote-tracking ref — a narrowed fetch refspec, or a tracking "
+                        "ref never fetched; repair the tracking config with the user"
+                    )
+                def_sha = git_out(toplevel, "rev-parse", "HEAD")
+                target = def_sha
+                note(f"{default} has no upstream — landing on the local default")
+            else:
+                remote = git_opt(toplevel, "config", "--get", f"branch.{default}.remote")
+                if not remote:
+                    raise Failure(
+                        f"{default} has an upstream but no branch.{default}.remote — "
+                        "repair the tracking config with the user"
+                    )
+                fetch_proc = git_run(toplevel, "fetch", "--quiet", remote)
+                if fetch_proc.returncode != 0:
+                    fetch_err = (fetch_proc.stdout + fetch_proc.stderr).decode("utf-8", "replace")
+                    raise Failure(
+                        f"git fetch {remote} failed: {sinan_defs.git_error(fetch_err)} — "
+                        f"{default} cannot be refreshed, so what would land is unknown; "
+                        "repair the remote with the user, or land by hand on their say-so"
+                    )
+                if git_opt(toplevel, "rev-parse", "--verify", "--quiet", f"{upstream_ref}^{{commit}}") is None:
+                    raise Failure(
+                        f"{default} tracks {upstream} but that ref does not resolve — "
+                        "the remote branch was renamed or deleted; re-point the upstream "
+                        "with the user"
+                    )
+                def_sha = git_out(toplevel, "rev-parse", "HEAD")
+                up_sha = git_out(toplevel, "rev-parse", f"{upstream_ref}^{{commit}}")
+                target = def_sha
+                if def_sha == up_sha:
+                    note(f"{default} is in sync with {upstream}")
+                elif is_ancestor(toplevel, def_sha, up_sha):
+                    fast_forward = True
+                    target = up_sha
+                elif is_ancestor(toplevel, up_sha, def_sha):
+                    note(f"{default} is ahead of {upstream} — nothing to pull")
+                elif is_ancestor(toplevel, up_sha, branch_tip_validated):
+                    note(
+                        f"{default} and {upstream} diverged, but {branch} contains "
+                        f"{upstream} — the merge is the resolution"
+                    )
+                else:
+                    raise Failure(
+                        f"{default} and {upstream} have diverged and {branch} does "
+                        "not contain {upstream} — resolve with the user; never guess".replace(
+                            "{upstream}", upstream
+                        )
+                    )
+
+            # Check the actual target before advancing any ref. A reviewed
+            # branch alone certifies only a merge that reproduces its tree.
+            already_upstream = is_ancestor(toplevel, branch_tip_validated, target)
+            if expected_default_tree:
+                verify_tree(
+                    toplevel, sinan_verify, expected_default_tree, target,
+                    ignore_dirs, "post-fetch default target",
+                )
+            if not already_upstream and (report or message_file or expected_default_tree or expected_merge_tree):
+                # merge-tree uses ort and ignores branch-specific merge options.
+                # Refuse these rather than silently overriding host policy.
+                key = f"branch.{default}.mergeOptions"
+                options = git_run(toplevel, "config", "--get", key)
+                if options.returncode not in (0, 1) or options.stdout.strip():
+                    raise Failure(f"cannot certify a merge with custom {key} — review the branch policy")
+                try:
+                    predicted_tree = sinan_defs.merge_result_tree(toplevel, target, branch_tip_validated)
+                except ValueError as exc:
+                    raise Failure(str(exc)) from exc
+                certified = expected_merge_tree or git_out(
+                    toplevel, "rev-parse", f"{branch_tip_validated}^{{tree}}"
+                )
+                verify_tree(toplevel, sinan_verify, certified, predicted_tree, ignore_dirs, "prospective merge")
+
+            if git_out(toplevel, "rev-parse", "HEAD") != def_sha:
+                raise Failure(f"{default} moved during verification — re-run branch review")
+            if fast_forward:
+                ff_proc = git_run(toplevel, "merge", "--ff-only", "--quiet", target)
+                if ff_proc.returncode != 0:
+                    raise Failure(f"fast-forward of {default} from {upstream} failed")
+                note(f"{default} fast-forwarded to {upstream}")
+
+            # Forge race: the sync above may have already brought the branch in.
+            if already_upstream:
+                landed_already = True
+                note(
+                    f"the sync brought {branch} into {default} — it was landed "
+                    "elsewhere; nothing was merged this run"
+                )
+
+        # 5. The `--no-ff` merge with verdict body and Sinan-* actor trailers.
+        if not landed_already:
+            current_branch_tip = git_out(toplevel, "show-ref", "--verify", "--hash", f"refs/heads/{branch}")
+            if current_branch_tip != branch_tip_validated:
+                raise Failure(
+                    f"{branch} moved during landing "
+                    f"({branch_tip_validated[:12]} -> {current_branch_tip[:12]}) — "
+                    "refusing to merge unvalidated commits; nothing was merged or removed"
+                )
+
+            merge_args = [
+                "-c",
+                "commit.cleanup=whitespace",
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "--no-log",
+                "--no-edit",
+            ]
+            if predicted_tree is not None:
+                merge_args.append("--strategy=ort")
+            temp_msg_path: Path | None = None
+            try:
+                if message_bytes is not None or merge_trailers:
+                    msg_bytes = f"Merge branch '{branch}'\n".encode("utf-8", "surrogateescape")
+                    if message_bytes is not None:
+                        msg_bytes += b"\n" + message_bytes
+                    if merge_trailers:
+                        # Older interpret-trailers needs a terminated last line
+                        # to insert the blank line separating the trailers.
+                        if not msg_bytes.endswith(b"\n"):
+                            msg_bytes += b"\n"
+                        trailer_args: list[str] = []
+                        for tline in merge_trailers.split("\n"):
+                            tline = tline.rstrip("\r")
+                            if tline:
+                                trailer_args.extend(["--trailer", tline])
+                        if trailer_args:
+                            tr_proc = git_run(
+                                toplevel,
+                                "interpret-trailers",
+                                "--if-exists",
+                                "add",
+                                *trailer_args,
+                                input_bytes=msg_bytes,
+                            )
+                            if tr_proc.returncode != 0:
+                                raise Failure(
+                                    "git interpret-trailers failed assembling merge "
+                                    "commit trailers — nothing was merged or removed"
+                                )
+                            msg_bytes = tr_proc.stdout
+                    try:
+                        with tempfile.NamedTemporaryFile(
+                            prefix="sinan-land.", delete=False
+                        ) as handle:
+                            handle.write(msg_bytes)
+                            temp_msg_path = Path(handle.name)
+                    except OSError as exc:
+                        raise Failure(
+                            f"could not create a temporary file for merge commit message: "
+                            f"{exc} — nothing was merged or removed"
+                        ) from exc
+                    merge_args.extend(["-F", str(temp_msg_path)])
+
+                if git_out(toplevel, "rev-parse", "HEAD") != target:
+                    raise Failure(f"{default} moved before merge — re-run branch review")
+                merge_proc = git_run(toplevel, *merge_args, branch_tip_validated)
+            finally:
+                if temp_msg_path is not None:
+                    try:
+                        temp_msg_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            if merge_proc.returncode != 0:
+                merge_err = (merge_proc.stdout + merge_proc.stderr).decode("utf-8", "replace")
+                if git_opt(toplevel, "rev-parse", "--verify", "--quiet", "MERGE_HEAD") is not None:
+                    diff_proc = git_run(toplevel, "diff", "--name-only", "--diff-filter=U")
+                    conflicts = " ".join(
+                        line.rstrip("\r")
+                        for line in diff_proc.stdout.decode(
+                            "utf-8", "surrogateescape"
+                        ).split("\n")
+                        if line.rstrip("\r")
+                    )
+                    abort_proc = git_run(toplevel, "merge", "--abort")
+                    if abort_proc.returncode != 0:
+                        raise Failure(
+                            f"the merge stopped ({sinan_defs.git_error(merge_err)}) and "
+                            "'git merge --abort' failed on top — the checkout is "
+                            "mid-merge; resolve with the user"
+                        )
+                    if not conflicts:
+                        raise Failure(
+                            f"merge of {branch} into {default} stopped without a "
+                            f"content conflict: {sinan_defs.git_error(merge_err)} — "
+                            "aborted; the branch is intact"
+                        )
+                    raise Failure(
+                        f"merge of {branch} into {default} conflicts ({conflicts}) — "
+                        "aborted; the branch is intact"
+                    )
+                raise Failure(
+                    f"git merge --no-ff {branch} failed: {sinan_defs.git_error(merge_err)}"
+                )
+            merged_this_run = True
+            if predicted_tree is not None:
+                actual_tree = git_out(toplevel, "rev-parse", f"refs/heads/{default}^{{tree}}")
+                if actual_tree != predicted_tree:
+                    raise Failure(
+                        f"landed tree {actual_tree} differs from predicted tree {predicted_tree} "
+                        "— branch and worktree retained, inspect the merge before pushing"
+                    )
+
+        # 6. Prove the landing, then clean up (each step gating the next).
+        if not is_ancestor(toplevel, f"refs/heads/{branch}", f"refs/heads/{default}"):
+            raise Failure(
+                f"the merge did not land: {branch} is not an ancestor of {default} "
+                "— do not force-delete it"
+            )
+        landed_desc = "the merge landed"
+
+        if worktree is not None:
+            if lookup_worktree_by_path(toplevel, worktree) is None:
+                note(f"no worktree is registered at {worktree} — already removed")
+            else:
+                rm_proc = git_run(toplevel, "worktree", "remove", str(worktree))
+                if rm_proc.returncode != 0:
+                    raise Failure(
+                        f"{landed_desc}, but 'git worktree remove {worktree}' refused "
+                        "— clear the worktree, then re-run sinan-land for the cleanup"
+                    )
+
+        holder = lookup_worktree_by_branch(toplevel, branch)
+        if holder is not None:
+            holder_path, _ = holder
+            if holder_path == toplevel:
+                raise Failure(
+                    f"{landed_desc}, but the primary checkout itself still holds "
+                    f"{branch} — switch it off the branch (e.g. git switch {default}), "
+                    "then re-run sinan-land for the cleanup"
+                )
+            raise Failure(
+                f"{landed_desc}, but {branch} is still checked out in the worktree "
+                f"at {holder_path} — re-run with --worktree {holder_path} so the "
+                "cleanup removes it first"
+            )
+
+        if not is_ancestor(toplevel, f"refs/heads/{branch}", f"refs/heads/{default}"):
+            raise Failure(
+                f"{landed_desc}, but {branch} is no longer contained in {default} "
+                "— it moved since the proof; resolve with the user, never force-delete"
+            )
+
+        del_proc = git_run(toplevel, "branch", "--quiet", "-D", branch)
+        if del_proc.returncode != 0:
+            del_err = (del_proc.stdout + del_proc.stderr).decode("utf-8", "replace")
+            raise Failure(
+                f"{landed_desc}, but 'git branch -D {branch}' refused "
+                f"({sinan_defs.git_error(del_err)}) — resolve it with the user"
+            )
+        cleanup_done = True
+
+        if landed_already and message_file is not None:
+            note(
+                "the --message-file verdict was recorded nowhere: nothing was merged "
+                "this run — put it in the run report or the forge merge if it must survive"
+            )
+        if landed_already and report:
+            note("the --report pre-land checks were skipped: nothing was merged this run")
+
+        # 7. Unconditional post-landing tracker check on committed default.
+        sinan_todo = bin_dir / "sinan-todo"
+        if sinan_todo.is_file() and os.access(sinan_todo, os.X_OK):
+            try:
+                todo_proc = subprocess.run(
+                    [os.fsencode(sinan_todo), b"check", sinan_defs._to_fs_bytes(f"refs/heads/{default}")],
+                    cwd=sinan_defs._to_fs_bytes(toplevel),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+            except OSError as exc:
+                note(
+                    f"sinan-todo check could not be executed for {default} ({exc}), "
+                    "so nothing checked it for an ID left in two tracker states at once "
+                    "— the landing stands; re-install sinan, then run "
+                    f".sinan/bin/sinan-todo check refs/heads/{default} there"
+                )
+            else:
+                if todo_proc.returncode != 0:
+                    todo_out = todo_proc.stdout.decode("utf-8", "replace").rstrip("\n")
+                    if todo_out:
+                        write_err(todo_out + "\n")
+                    if todo_proc.returncode == 1:
+                        raise Failure(
+                            f"{landed_desc} and the cleanup is done, but sinan-todo check "
+                            f"refuses on {default} as committed (above) — reconcile the "
+                            f"tracker in a checkout of {default}, then push; re-running "
+                            f"sinan-land recovers nothing, {branch} is already deleted"
+                        )
+                    note(
+                        f"sinan-todo check answered neither pass nor refusal for {default} "
+                        f"(exit {todo_proc.returncode}, its own output above), so nothing "
+                        "checked it for an ID left in two tracker states at once — the "
+                        "landing stands; re-install sinan, then run "
+                        f".sinan/bin/sinan-todo check refs/heads/{default} there"
+                    )
+        else:
+            note(
+                f"no executable sinan-todo beside this script in {bin_dir}, so nothing "
+                f"checked {default} for an ID left in two tracker states at once — "
+                "re-install sinan, then run .sinan/bin/sinan-todo check there"
+            )
+
+        # stdout claims only what this run did.
+        short_sha = git_out(toplevel, "rev-parse", "--short", f"refs/heads/{default}")
+        if landed_already:
+            write_out(f"{default} already contains {branch} at {short_sha}\n")
+        else:
+            write_out(f"landed {branch} into {default} at {short_sha}\n")
+        return 0
+
+    except Usage as exc:
+        note(str(exc))
+        if toplevel is not None:
+            restore_head(toplevel, original_branch, original_head)
+        return 2
+    except Failure as exc:
+        note(str(exc))
+        if toplevel is not None:
+            restore_head(toplevel, original_branch, original_head)
+        if merged_this_run and cleanup_done:
+            note(
+                f"{default} carries the landed merge and the cleanup is complete — "
+                f"the stop above is neither: it is what {default} still owes before any push"
+            )
+        elif merged_this_run:
+            note(
+                f"{default} carries the landed merge and still owes any push — "
+                "resolve the refusal before cleanup"
+            )
+        return 1
+    except BaseException:
+        if toplevel is not None:
+            restore_head(toplevel, original_branch, original_head)
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
